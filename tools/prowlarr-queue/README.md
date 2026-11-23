@@ -100,3 +100,8 @@ launcher SHA-256
 Its managed container selection still excludes Byparr and Prowlarr, and the
 separate-owner image/start identities match production. The real Prowlarr proxy
 test passes with the original pinned image and queue-aware settings unchanged.
+
+Reverified 2026-11-23 against release `2026.11.18.1`, launcher SHA-256
+`c402ae5eee7dac36470bc6dc0fa5923eb44d31a08a4acf2a79c9c849515046f7`.
+The same separate-owner exclusion and exact production image/start identities
+remain; actual proxy test 200 and original queue-aware settings pass unchanged.
