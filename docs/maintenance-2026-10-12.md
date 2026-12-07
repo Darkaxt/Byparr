@@ -590,9 +590,9 @@ Acceptance:
 
 | Stage | Status | Criteria | Evidence / remaining acceptance |
 | --- | --- | --- | --- |
-| Compatible security lock integration and preservation verification | ACTIVE | D1-D3 | D1-D2 verified; exact cleanup applied; only source synchronization remains in D3 |
+| Compatible security lock integration and preservation verification | COMPLETE | D1-D3 | Exact lock selection, installed-path/live preservation checks, cleanup and source synchronization verified; no runtime replacement required |
 
-No tracked deferrals. Current gaps remain within this one stage.
+Blockers: none. Tracked deferrals: none. D1-D3 are satisfied and verified.
 Read-only operators will use `E:/Temp/byparr-maintenance-20261207` and the existing
 `tools/remote_ct.py` route. Local validation uses Pipeline with a 256 MiB tree cap
 and required D: scratch `D:/Temp/byparr-maintenance-20261207/pipeline`.
@@ -653,4 +653,9 @@ process trees have exited. Compact review/source/runtime/live/boundary/pipeline/
 cleanup evidence remains in the retained D: directory. No task Docker container,
 volume, custom image, remote staging or recovery snapshot was created. No external
 release or unrelated service upgrade occurred. No required repair or live delivery
-blocker remains; source synchronization is the final maintenance acceptance item.
+blocker remains. Implementation commit `ca0e6dd3b6f5e41b6014d803f73d0affc7097953`
+was pushed and independently read back from origin/custom-post. D1-D3 final
+reconciliation is complete. Production intentionally retains its qualified
+immutable runtime; this is a verified lock-resolution update, not a claim that
+production installed lxml-html-clean 0.4.7. Documentation-only closure leaves
+the inspected source/runtime/live evidence applicable.
