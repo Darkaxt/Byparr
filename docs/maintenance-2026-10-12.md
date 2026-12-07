@@ -556,3 +556,101 @@ created. No deployment, restart, recovery, external release or unrelated service
 upgrade occurred. No current actionable availability/data-integrity defect or
 external blocker was found. The accepted private release remains in service;
 this no-change review needs no formal implementation stage or new release cycle.
+
+## Weekly review, 2026-12-07
+
+Authorization: already_authorized seamless maintenance. Clean preflight and
+origin/custom-post identify `fc93a9222df6e46a53e2c2647174e31bc6c151b8`.
+Review range: `c81385f59ec978ef81909a273e514ca6d9ace2a9..d2db622b3bed759807cc588756c6e7bad5fc5fd4`.
+The entire delta is upstream `d2db622` / PR 464: the lxml-html-clean package
+record 0.4.6 -> 0.4.7. Select that exact record into the fork's older 0.4.5 lock;
+do not import previously excluded runtime/dependency upgrades with it.
+
+Primary advisories describe non-default Cleaner configurations:
+[GHSA-vfhw-gfwp-vxfj](https://github.com/fedora-python/lxml_html_clean/security/advisories/GHSA-vfhw-gfwp-vxfj)
+and [GHSA-5gvf-7wqf-r4cv](https://github.com/fedora-python/lxml_html_clean/security/advisories/GHSA-5gvf-7wqf-r4cv).
+They concern retained raw-text comments and script-bearing attributes when
+safe-attribute filtering is disabled. A package version alone does not establish
+an exposed Byparr sanitizer boundary. Inspect the installed imports/call paths
+before deciding whether the immutable production runtime needs replacement.
+
+Acceptance:
+
+- D1: Match the selected complete package record/hashes to upstream 0.4.7 and
+  prove every other parsed lock record and all runtime/application/client inputs
+  unchanged. Preserve complete upstream provenance and previous exclusions.
+- D2: Inspect installed package versions, Cleaner usage and actual Byparr/trafilatura
+  extraction boundary. Correct any evidenced affected live path; do not infer
+  exposure or clearance from version alone. Verify original endpoint GET/UUID,
+  readiness, image/resources/protections, Prowlarr pin/settings/proxy and updater
+  exclusions. Runtime changes, if required, retain all existing qualification gates.
+- D3: Commit/push the verified result and clean exact task scratch. No unnecessary
+  rebuild, restart, image or recovery artifact for a lock-only change; preserve
+  authenticated administration, original endpoint and private delivery policy.
+
+| Stage | Status | Criteria | Evidence / remaining acceptance |
+| --- | --- | --- | --- |
+| Compatible security lock integration and preservation verification | ACTIVE | D1-D3 | D1-D2 verified; exact cleanup applied; only source synchronization remains in D3 |
+
+No tracked deferrals. Current gaps remain within this one stage.
+Read-only operators will use `E:/Temp/byparr-maintenance-20261207` and the existing
+`tools/remote_ct.py` route. Local validation uses Pipeline with a 256 MiB tree cap
+and required D: scratch `D:/Temp/byparr-maintenance-20261207/pipeline`.
+Cleanup transaction: `0ba6dd14d11b442d673a2ae716b52d6d`. Retained receipts:
+`D:/Artifacts/Byparr/2026-12-07-maintenance`. No live mutation has occurred.
+
+D1: parsed TOML comparison matches the entire selected 0.4.7 record to upstream,
+including wheel SHA-256
+`f93785f536c0a3fd595dabf9fc00aea2d1538ca7953227933576a3586f6f77e5`.
+All other parsed lock entries/metadata and all application/runtime/client and
+production configuration inputs are unchanged. This updates development/build
+resolution; it does not claim that production installed packages changed.
+
+D2: actual installed versions remain lxml-html-clean 0.4.5, lxml 6.1.1,
+trafilatura 2.2.0 and Invisible Playwright 0.7.2. Import tracing finds Cleaner
+loaded indirectly through jusText's module import, not an application sanitizer
+call. Installed Byparr/trafilatura source has no Cleaner invocation; trafilatura's
+custom jusText path calls paragraph classification directly, bypassing jusText's
+preprocessor. A guarded installed-runtime check exercises both Byparr's actual
+`_extract_content` and custom jusText fallback with a Cleaner constructor trap:
+zero constructor calls, default txt output and expected article text. Raw `/v1`
+HTML remains untrusted source content, not a sanitized-HTML promise. These two
+advisories therefore do not expose an affected sanitizer boundary in the current
+service; a production dependency/browser replacement is not required for this
+lock-only selection. Do not equate imported code with a demonstrated vulnerability.
+
+Fresh original HTTPS GET UUID `c6bd6467-85d6-4c5c-8560-a6b94d327d17` returns
+API/target 200 and the Example Domain document; completed UUID feedback is 404,
+and browser-free readiness is healthy/idle with zero queued operations. Actual
+Byparr image/container/start identity, exact Compose, one CPU/2 GiB/no-extra-swap/
+512 PIDs and security/log/private port/network/DNS bounds match accepted production.
+Prowlarr's actual proxy test is 200 with its original image/container/start identity,
+host, 120-second execution budget and waitForQueue=true unchanged. Its immutable
+pin/pull_policy and updater's separate-owner exclusions are preserved. The updater
+still selects qualified `2026.11.18.1`, launcher SHA-256
+`c402ae5eee7dac36470bc6dc0fa5923eb44d31a08a4acf2a79c9c849515046f7`.
+No client, admission, runtime or adapter change needs new held-queue or fresh
+Uptodown qualification. No production mutation, restart or recovery occurred.
+
+Accepted Pipeline tickets `15c9fe6a00ccb9769f7e5c7f03d32326` (session 66220) and
+`cb26313afe56258c35341f089cb9526c` completed with actual assertion/workflow exit 0,
+failure=null, empty stderr and verified process-tree exit. Local tree peaks were
+62287872 and 50847744 bytes under 256 MiB caps. Earlier completed diagnostic jobs
+disproved a no-import assumption, then exposed an operator-only FastAPI route
+census error; neither reached the proxy/browser requests or mutated production.
+Their concrete outcomes are retained in the compact pipeline receipts; there is
+no uncertain operation to replay. `source-proof.json`, `verification.json` and
+`sanitizer-boundary.json` retain the acceptance evidence.
+
+Debt assessment: exact dependency lock selection and maintenance provenance add
+no runtime control flow, state owner, retry, bypass or abstraction. No consolidation
+is needed. No runtime release/redeployment or permanent recovery image is required.
+
+D3 cleanup: exact transaction `0ba6dd14d11b442d673a2ae716b52d6d` is applied;
+17 reviewed entries (14 files, three directories), 23174 logical bytes, no
+exclusions/errors. Exact E: and D: scratch roots are absent; all original owned
+process trees have exited. Compact review/source/runtime/live/boundary/pipeline/
+cleanup evidence remains in the retained D: directory. No task Docker container,
+volume, custom image, remote staging or recovery snapshot was created. No external
+release or unrelated service upgrade occurred. No required repair or live delivery
+blocker remains; source synchronization is the final maintenance acceptance item.
