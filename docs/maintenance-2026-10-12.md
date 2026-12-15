@@ -659,3 +659,54 @@ reconciliation is complete. Production intentionally retains its qualified
 immutable runtime; this is a verified lock-resolution update, not a claim that
 production installed lxml-html-clean 0.4.7. Documentation-only closure leaves
 the inspected source/runtime/live evidence applicable.
+
+## Weekly review, 2026-12-15
+
+Already-authorized maintenance. Clean preflight and freshly fetched
+origin/custom-post match `b0f7793c292dc7d7ef9c41ad343366e11a7992e6`.
+Freshly fetched upstream main remains `d2db622b3bed759807cc588756c6e7bad5fc5fd4`;
+there are no new commits beyond the fully reviewed December 7 lock integration.
+The recorded selective integration and runtime-path assessment remain applicable.
+No application/runtime/adapter/client/admission change requires a build, runtime
+qualification or deployment. Repository Actions remain disabled.
+
+Read-only operators `verify.py`/`remote.py` use
+`E:/Temp/byparr-maintenance-20261215` and existing `tools/remote_ct.py` transport.
+The local finite validation uses Pipeline with a 256 MiB tree cap and required
+D: scratch `D:/Temp/byparr-maintenance-20261215/pipeline`. Exact cleanup transaction:
+`1eaebc2a0fa4f2bc5a897b4f4cc56fe0`. Retained receipts:
+`D:/Artifacts/Byparr/2026-12-15-maintenance`. Original-endpoint/UUID and Prowlarr
+preservation checks, actual protections/update exclusions, verified gate tree
+exit and exact cleanup passed. Only this maintenance record changed; runtime
+source/configuration and all dependency/client pins remain untouched.
+
+Fresh original HTTPS GET UUID `80aa11b1-a39b-4d46-88bf-71facefcd9b7` returned
+API/target 200 and the Example Domain document; completed UUID feedback is 404.
+Final browser-free readiness is healthy/idle with zero queued operations. Actual
+Byparr image/container/start identity, zero restarts/no OOM, exact production
+Compose, one CPU/2 GiB/no-extra-swap/512 PIDs and security/log/private binding/
+network/DNS protections match accepted production. Prowlarr's actual proxy test
+returns 200 with original image/container/start identity, saved host, waitForQueue
+and 120-second execution budget unchanged; its immutable pin/pull_policy remain.
+Updater `2026.11.18.1` and launcher hash
+`c402ae5eee7dac36470bc6dc0fa5923eb44d31a08a4acf2a79c9c849515046f7` are unchanged.
+Inspected selection still excludes Byparr/Prowlarr from managed containers and
+preserves exact separate-owner image/start identities. No updater or unrelated
+service was changed. No runtime, adapter, admission or client change requires
+new Uptodown or held-queue qualification.
+
+Original Pipeline ticket `34119b7492335faa373a154525fe6c86`, exec session 37927,
+completed with workflow/native exit 0, failure=null and tree_exit_verified=true.
+Actual assertions/stdout pass and stderr is empty; local tree peak 67821568 bytes
+is within its 256 MiB cap. `verification.json` and the compact pipeline receipt
+retain the results; temporary sources/logs have no live consumer.
+
+Exact cleanup transaction `1eaebc2a0fa4f2bc5a897b4f4cc56fe0` is applied: eight
+reviewed entries (five files, three directories), 9366 logical bytes, no exclusions
+or errors. Both exact E: and D: scratch roots are absent; all owned process trees
+have exited. Compact verification/gate/preflight/cleanup receipts remain in the
+D: evidence directory. No task Docker container/volume/image, remote staging or
+recovery snapshot was created. No deployment, restart, recovery, external release
+or unrelated upgrade occurred. No current actionable availability/data-integrity
+defect or external blocker was found. The accepted private release remains in
+service; this no-change review needs no formal implementation or release stage.
