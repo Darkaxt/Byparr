@@ -19,13 +19,29 @@ class _NoticeText(HTMLParser):
 
     _hidden_tags = frozenset({"head", "script", "style", "noscript", "template"})
 
+    _breaks = frozenset({
+        "address", "article", "aside", "br", "div", "footer", "header", "hr",
+        "h1", "h2", "h3", "h4", "h5", "h6", "li", "main", "nav", "p", "pre",
+        "section", "td", "th", "tr",
+    })
+
+    def _boundary(self, tag: str) -> None:
+        if self.hidden:
+            return
+        if tag in self._breaks:
+            self.parts.append(" ")
+        elif tag in {"q", "blockquote"}:
+            self.parts.append('"')
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # noqa: ARG002 - HTMLParser callback
         if tag in self._hidden_tags:
             self.hidden += 1
+        self._boundary(tag)
 
     def handle_endtag(self, tag: str) -> None:
         if tag in self._hidden_tags:
             self.hidden = max(0, self.hidden - 1)
+        self._boundary(tag)
 
     def handle_data(self, data: str) -> None:
         if not self.hidden:
@@ -33,12 +49,10 @@ class _NoticeText(HTMLParser):
 
 
 def _browser_notice(html: str) -> bool:
-    if "checking" not in html.lower():
-        return False
     parser = _NoticeText()
     parser.feed(html)
     parser.close()
-    text = " ".join(" ".join(parser.parts).lower().split()).rstrip(" .…")
+    text = " ".join("".join(parser.parts).lower().split()).rstrip(" .…")
     return text == "wait a moment, checking your browser"
 
 

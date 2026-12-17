@@ -27,16 +27,15 @@ class LogRequest(BaseHTTPMiddleware):
             )
         request.state.byparr_scripted = request_body.has_scripts
         request.state.byparr_request_id = str(request_body.request_id or uuid4())
-        logger.info(
-            f"From: {request.client.host if request.client else 'unknown'} at {time.strftime('%Y-%m-%d %H:%M:%S')}: {request_body.url}"
-        )
+        request_id = request.state.byparr_request_id
+        logger.info("Starting request %s", request_id)
         response = await call_next(request)
         response.headers["X-Request-ID"] = request.state.byparr_request_id
         process_time = time.perf_counter() - start_time
 
         if response.status_code == HTTPStatus.OK:
-            logger.info(f"Done {request_body.url} in {process_time:.2f}s")
+            logger.info(f"Done {request_id} in {process_time:.2f}s")
         else:
-            logger.warning(f"Failed {request_body.url} in {process_time:.2f}s")
+            logger.warning(f"Failed {request_id} in {process_time:.2f}s")
 
         return response
