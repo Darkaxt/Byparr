@@ -166,6 +166,8 @@ def fake_dep(
 
     def count_for(selector: str) -> int:
         """Answer the marker check from the script, else from `challenged`."""
+        if selector == "body":
+            return 0  # No inline redirect document in this fixture.
         if selector not in CF_INTERSTITIAL_INDICATORS_SELECTORS or not remaining:
             return 1 if challenged else 0
         return remaining.pop(0) if len(remaining) > 1 else remaining[0]

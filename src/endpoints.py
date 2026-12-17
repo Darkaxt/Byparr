@@ -125,12 +125,13 @@ async def read_item(
             status_code=408,
             detail="Timed out while loading the page or solving the challenge",
         ) from e
-    except PlaywrightError as e:
-        logger.error("Could not reach the target: %s", e)
+    except PlaywrightError:
+        # Browser diagnostics can include the full temporary delivery URL.
+        logger.error("Could not reach the target")
         raise HTTPException(
             status_code=502,
-            detail=f"Could not reach the target: {e}",
-        ) from e
+            detail="Could not reach the target",
+        ) from None
     finally:
         dep.page.remove_listener("response", capture_response)
     if page_request is None:

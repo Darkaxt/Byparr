@@ -20,6 +20,7 @@ def dependency(status=200, content_type="text/html", body=b"done"):
     page = AsyncMock()
     page.url = "https://example.test/post"
     page.main_frame = MagicMock()
+    page.locator = MagicMock(return_value=MagicMock(count=AsyncMock(return_value=0)))
     page.on = MagicMock()
     page.remove_listener = MagicMock()
     response = MagicMock(status=status, headers={"content-type": content_type})
@@ -162,7 +163,7 @@ async def test_challenged_post_never_silently_replays():
     """Require caller permission before issuing an additional POST."""
     dep = dependency()
     with (
-        patch("src.endpoints.challenge_present", AsyncMock(return_value=True)),
+        patch("src.endpoints.challenge_present", AsyncMock(side_effect=[True, False] * 2)),
         patch("src.endpoints.solve_challenge", AsyncMock()),
         pytest.raises(HTTPException) as error,
     ):
@@ -181,7 +182,7 @@ async def test_explicit_replay_is_limited_to_one():
     """A second challenge cannot create an unbounded replay loop."""
     dep = dependency()
     with (
-        patch("src.endpoints.challenge_present", AsyncMock(return_value=True)),
+        patch("src.endpoints.challenge_present", AsyncMock(side_effect=[True, False] * 2)),
         patch("src.endpoints.solve_challenge", AsyncMock()),
         pytest.raises(HTTPException) as error,
     ):
