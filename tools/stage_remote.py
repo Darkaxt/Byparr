@@ -1,9 +1,10 @@
-"""Transfer the small source/fixture packet, never dependencies or browser files."""
+"""Transfer sources, fixtures and the verified wheel for the offline image."""
 
 import base64
 from pathlib import Path
 
 from remote_ct import run
+from stage_cleaner import NAME, verified_wheel
 
 # ruff: noqa: INP001 - standalone operator script
 
@@ -20,6 +21,7 @@ packet = {
     p.relative_to(root).as_posix(): base64.b64encode(p.read_bytes()).decode()
     for p in paths
 }
+packet[NAME] = base64.b64encode(verified_wheel()).decode()
 source = """
 import base64, json, pathlib, subprocess, hashlib
 root=pathlib.Path('/opt/byparr-custom')

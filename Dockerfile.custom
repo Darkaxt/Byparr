@@ -1,6 +1,12 @@
 # Reuse installed immutable browser/dependency layers; no network build steps.
 FROM ghcr.io/thephaseless/byparr@sha256:874f719518f617d03a60e03411fc5d090647e1a877041e81f8dc965927c7deb6
 USER root
+# Stage with tools/stage_cleaner.py before the network-disabled build.
+COPY lxml_html_clean-0.4.7-py3-none-any.whl /tmp/
+RUN cd /tmp && echo 'f93785f536c0a3fd595dabf9fc00aea2d1538ca7953227933576a3586f6f77e5  lxml_html_clean-0.4.7-py3-none-any.whl' | sha256sum -c - && \
+    uv pip install --offline --no-index --no-deps --no-cache --python /app/.venv/bin/python ./lxml_html_clean-0.4.7-py3-none-any.whl && \
+    /app/.venv/bin/python -c "import importlib.metadata as m; assert m.version('lxml-html-clean') == '0.4.7'" && \
+    rm lxml_html_clean-0.4.7-py3-none-any.whl
 COPY src /app/src
 COPY main.py /app/main.py
 COPY runtime/patch_firefox_redirects.py /app/runtime/patch_firefox_redirects.py
