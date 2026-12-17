@@ -26,7 +26,7 @@ def idle(api, container, request_id=None):
     code, state, _ = call(api + '/ready')
     free = code == 200 and state['browser']['active'] is False and state['browser']['queued'] == 0
     forgotten = request_id is None or call(api + '/queue/' + request_id)[0] == 404
-    names = subprocess.check_output(['docker','top',container,'-eo','comm'], text=True).splitlines()[1:]
+    names = subprocess.check_output(['docker','top',container,'-eo','pid,comm'], text=True).splitlines()[1:]
     browsers = [name for name in names if any(s in name.lower() for s in ('firefox','camoufox','playwright','node','web content','chromium','browser'))]
     print('admission_free=', free, 'request_released=', forgotten, 'browser_processes=',len(browsers), flush=True)
     return free and forgotten and not browsers
