@@ -148,7 +148,9 @@ async def _transfer(page: Page, edition: Edition, root: Path) -> int:
             content_type="text/html",
             body="<title>Transfer</title>",
             headers={
-                "Content-Security-Policy": "default-src 'none'; connect-src 'self'"
+                # Firefox implements evaluate via eval. Only our static shell
+                # runs here; remote scripts and off-origin fetches stay blocked.
+                "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-eval'; connect-src 'self'"
             },
         )
 

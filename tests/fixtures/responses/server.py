@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 import zipfile
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -40,13 +41,21 @@ def pdf():
     return bytes(data)
 
 
-def epub():
+COUNTS = Counter()
+
+
+def epub(*, large=False):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w') as archive:
         archive.writestr('mimetype', 'application/epub+zip')
         archive.writestr('META-INF/container.xml', '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
         archive.writestr('book.opf', '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Fixture</dc:title><dc:identifier id="id">fixture</dc:identifier><dc:language>en</dc:language></metadata><manifest><item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="p"/></spine></package>')
-        archive.writestr('p.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title></head><body>Fixture</body></html>')
+        with archive.open('p.xhtml', 'w') as page:
+            page.write(b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title></head><body>Fixture')
+            if large:
+                for _ in range(480):
+                    page.write(b' ' * 65536)
+            page.write(b'</body></html>')
     return stream.getvalue()
 
 
@@ -72,6 +81,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         case = url.path.strip('/')
+        if case == 'counts':
+            self.reply(json.dumps(COUNTS).encode(), 'application/json')
+            return
+        COUNTS[case] += 1
         if case.startswith('book/') and case.endswith('/title.html'):
             name = case.split('/')[1]
             if not name.isalpha():
@@ -96,8 +109,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(b'', status=404)
 
     def transfer(self, name):
-        data = epub()
-        if name == 'inline':
+        data = epub(large=name == 'large')
+        if name in ('inline', 'large'):
             self.reply(data, 'application/epub+zip')
         elif name == 'attachment':
             self.reply(data, 'application/octet-stream', Content_Disposition='attachment; filename="ignore.epub"')
