@@ -72,7 +72,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         case = url.path.strip('/')
-        if case in PAGES:
+        if case.startswith('book/') and case.endswith('/title.html'):
+            name = case.split('/')[1]
+            if not name.isalpha():
+                self.reply(b'', status=404)
+                return
+            self.reply(f'<a class="dlButton" href="/reader">Read</a><a class="dlButton addDownloadedBook" href="/dl/{name}">Get</a>'.encode())
+        elif case.startswith('dl/'):
+            self.transfer(case[3:])
+        elif case in PAGES:
             self.reply(f'<html><body>{PAGES[case]}</body></html>'.encode())
         elif case == 'redirect':
             self.reply(b'', status=302, Location='/ordinary')
@@ -84,6 +92,33 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(epub(), 'application/epub+zip')
         elif case in ('api', 'feed/api', 'feed'):
             self.feed(parse_qs(url.query))
+        else:
+            self.reply(b'', status=404)
+
+    def transfer(self, name):
+        data = epub()
+        if name == 'inline':
+            self.reply(data, 'application/epub+zip')
+        elif name == 'attachment':
+            self.reply(data, 'application/octet-stream', Content_Disposition='attachment; filename="ignore.epub"')
+        elif name == 'partial':
+            self.reply(data, 'application/epub+zip', 206, Content_Range=f'bytes 0-{len(data)-1}/{len(data)+1}')
+        elif name == 'challenge':
+            self.reply(NOTICE.encode())
+        elif name == 'cross':
+            self.reply(b'', status=302, Location='https://other.invalid/file')
+        elif name in ('oversize', 'timeout', 'short'):
+            self.send_response_only(200)
+            self.send_header('Content-Type', 'application/epub+zip')
+            self.send_header('Content-Length', str((32 << 20)+1 if name == 'oversize' else len(data)+1))
+            self.end_headers()
+            self.wfile.write(data)
+            if name == 'timeout':
+                self.connection.settimeout(15)
+                try:
+                    self.connection.recv(1)
+                except OSError:
+                    pass
         else:
             self.reply(b'', status=404)
 

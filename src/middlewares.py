@@ -3,11 +3,12 @@ from http import HTTPStatus
 from json import JSONDecodeError
 from uuid import uuid4
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from pydantic import ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
 
+from src.epub import Edition
 from src.models import LinkRequest
 from src.utils import logger
 
@@ -15,17 +16,25 @@ from src.utils import logger
 class LogRequest(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         """Log requests."""
-        if request.url.path != "/v1" or request.method != "POST":
+        if request.url.path not in {"/v1", "/v1/epub"} or request.method != "POST":
             return await call_next(request)
 
         start_time = time.perf_counter()
         try:
-            request_body = LinkRequest.model_validate(await request.json())
+            if request.url.path == "/v1/epub":
+                if any(k.lower().startswith("x-proxy-") for k in request.headers):
+                    return JSONResponse({"detail": "Invalid headers"}, status_code=422)
+                request_body = Edition.model_validate(await request.json())
+                request_body.origin()
+            else:
+                request_body = LinkRequest.model_validate(await request.json())
+                request.state.byparr_scripted = request_body.has_scripts
+        except HTTPException as error:
+            return JSONResponse({"detail": error.detail}, status_code=error.status_code)
         except ValidationError, JSONDecodeError, UnicodeDecodeError:
             return JSONResponse(
                 status_code=422, content={"detail": "Invalid Byparr request"}
             )
-        request.state.byparr_scripted = request_body.has_scripts
         request.state.byparr_request_id = str(request_body.request_id or uuid4())
         request_id = request.state.byparr_request_id
         logger.info("Starting request %s", request_id)

@@ -23,6 +23,7 @@ from src.challenge import (
 )
 from src.consts import VERSION
 from src.content import build_response_content
+from src.epub import deliver
 from src.models import (
     HealthcheckResponse,
     LinkRequest,
@@ -43,6 +44,7 @@ warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 
 router = APIRouter()
+router.post("/v1/epub")(deliver)
 
 BrowserDep = Annotated[BrowserDepClass, Depends(get_browser, scope="function")]
 
