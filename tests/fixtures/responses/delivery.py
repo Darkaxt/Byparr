@@ -6,7 +6,7 @@ import json
 import runpy
 import subprocess
 import uuid
-from time import monotonic
+from time import monotonic, sleep
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.error import HTTPError
@@ -55,13 +55,21 @@ def check(api, origin, container):
             job = pool.submit(post, api, payload)
             if case in ('large', 'oversize'):
                 samples = []
-                while not job.done():
+                while not samples or not job.done():
                     rows = subprocess.check_output(['docker','top',container,'-eo','pid,rss'], text=True, timeout=10).splitlines()[1:]
                     samples.append(sum(int(line.split()[1]) for line in rows))
                     wait([job], timeout=0.15)
                 print(case, 'sampled peak summed RSS KiB:', max(samples), 'samples:',len(samples), flush=True)
             status, headers, body = job.result()
         elapsed = monotonic() - start
+        # Request-scoped teardown starts after the last response byte.
+        sent = monotonic()
+        while not kit['idle'](api, container, uid):
+            remaining = 10 - (monotonic() - sent)
+            if remaining <= 0:
+                raise SystemExit('Not idle after '+case)
+            sleep(min(0.25, remaining))
+        print(case, 'observed release lag seconds:', round(monotonic()-sent, 3), flush=True)
         after = counts(container, origin)
         hits = [after.get(key,0) - before.get(key,0) for key in ('book/'+case+'/title.html','dl/'+case)]
         print(case, 'edition/file requests:', hits, 'bytes:', len(body), 'seconds:', round(elapsed,2), flush=True)
@@ -75,8 +83,6 @@ def check(api, origin, container):
         elif ok:
             ok = json.loads(body) == {'detail':{502:'Invalid EPUB transfer',413:'EPUB too large',408:'EPUB transfer timed out'}[expected]}
         print(case, status, 'ok' if ok else 'unexpected', flush=True)
-        if not kit['idle'](api, container, uid):
-            raise SystemExit('Not idle after '+case)
         subprocess.run(['docker','exec',container,'/app/.venv/bin/python','-B','-c',
                         'import pathlib,tempfile,sys; sys.exit(int(any(pathlib.Path(tempfile.gettempdir()).glob("epub-*"))))'], check=True, timeout=10)
         if not ok:
