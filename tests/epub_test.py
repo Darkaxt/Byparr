@@ -1,20 +1,101 @@
 """Exercise opt-in delivery without a live catalogue or browser."""
 
+import asyncio
 import base64
+import json
+from collections.abc import AsyncIterator
 from http import HTTPStatus
 from unittest.mock import AsyncMock
 from uuid import uuid4
+from zipfile import ZipFile
 
 import pytest
 from starlette.testclient import TestClient
 
 from main import app
+from src import epub as delivery
+from src import middlewares
 from src.utils import get_browser
 from tests.fixtures.responses.server import epub
 from tests.main_test import fake_dep
 
 ORIGIN = "https://catalogue.invalid"
 URL = ORIGIN + "/book/edition/title.html"
+
+
+def test_zip64_member_without_archive_locator(tmp_path):
+    """A tiny forced-ZIP64 member still requires ZIP64 support."""
+    path = tmp_path / "sample.epub"
+    for forced in (False, True):
+        path.write_bytes(epub())
+        with (
+            ZipFile(path, "a") as archive,
+            archive.open("extra", "w", force_zip64=forced) as entry,
+        ):
+            entry.write(b"small")
+        if forced:
+            with pytest.raises(ValueError, match=r"^$"):
+                delivery._check_archive(path, path.stat().st_size)  # noqa: SLF001
+        else:
+            delivery._check_archive(path, path.stat().st_size)  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_stalled_asgi_send_releases_browser_and_scratch(monkeypatch):
+    """Block the actual server send, not the chunk producer inside middleware."""
+    monkeypatch.setenv("BYPARR_EPUB_ORIGIN", ORIGIN)
+    monkeypatch.setattr(middlewares, "SEND_SECONDS", 0.1, raising=False)
+    released = asyncio.Event()
+    stalled = asyncio.Event()
+    roots = []
+    starts = []
+
+    async def browser() -> AsyncIterator[object]:
+        try:
+            yield fake_dep()
+        finally:
+            released.set()
+
+    async def stage(_page, _edition, root) -> int:
+        roots.append(root)
+        return (root / "payload").write_bytes(b"x" * (8 * delivery.CHUNK))
+
+    used = False
+
+    async def receive() -> dict:
+        nonlocal used
+        if not used:
+            used = True
+            return {"type": "http.request", "body": json.dumps({"url": URL}).encode()}
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message) -> None:
+        if message["type"] == "http.response.start":
+            starts.append(message["status"])
+        else:
+            assert released.is_set()
+            stalled.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(delivery, "_transfer", stage)
+    app.dependency_overrides[get_browser] = browser
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/epub",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    try:
+        async with asyncio.timeout(2):
+            await app(scope, receive, send)
+    finally:
+        del app.dependency_overrides[get_browser]
+    assert stalled.is_set()
+    assert starts == [HTTPStatus.OK]
+    assert released.is_set()
+    assert not roots[0].exists()
 
 
 @pytest.mark.parametrize("partial", [True, False])

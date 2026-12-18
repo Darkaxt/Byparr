@@ -6,6 +6,7 @@ import os
 import re
 import struct
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -107,6 +108,54 @@ async def _pull(page: Page, url: str, dest: Path, *, edition: bool) -> int:
     return size
 
 
+def _ordinary_extra(extra: bytes) -> None:
+    pos = 0
+    while pos < len(extra):
+        tag, length = struct.unpack_from("<HH", extra, pos)
+        pos += 4 + length
+        if tag == 1 or pos > len(extra):
+            raise ValueError
+
+
+def _check_members(path: Path, offset: int, length: int, count: int) -> None:
+    # ZipFile normalizes ZIP64 sentinels. Check the original metadata first,
+    # including local-only ZIP64 extras written for seekable output streams.
+    sentinel = 0xFFFFFFFF
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        directory = stream.read(length)
+        pos = 0
+        local_extras = 0
+        for _ in range(count):
+            if directory[pos : pos + 4] != b"PK\x01\x02":
+                raise ValueError
+            packed, plain, name, extra, comment, disk = struct.unpack_from(
+                "<II4H", directory, pos + 20
+            )
+            (local,) = struct.unpack_from("<I", directory, pos + 42)
+            if sentinel in (packed, plain, local) or disk or local >= offset:
+                raise ValueError
+            pos += 46 + name
+            _ordinary_extra(directory[pos : pos + extra])
+            pos += extra + comment
+            stream.seek(local)
+            header = stream.read(30)
+            if not header.startswith(b"PK\x03\x04"):
+                raise ValueError
+            packed, plain, name, extra = struct.unpack_from("<IIHH", header, 18)
+            local_extras += extra
+            if (
+                local_extras > offset
+                or sentinel in (packed, plain)
+                or local + 30 + name + extra + packed > offset
+            ):
+                raise ValueError
+            stream.seek(name, 1)
+            _ordinary_extra(stream.read(extra))
+        if pos != length:
+            raise ValueError
+
+
 def _check_archive(path: Path, size: int) -> None:
     # Reject huge directories and ZIP64 before ZipFile builds its entry list.
     with path.open("rb") as stream:
@@ -128,6 +177,7 @@ def _check_archive(path: Path, size: int) -> None:
         stream.seek(-42, 2)
         if stream.read(4) == b"PK\x06\x07":
             raise ValueError
+    _check_members(path, offset, length, count)
     with ZipFile(path) as archive:
         info = archive.getinfo("mimetype")
         if (
@@ -169,18 +219,33 @@ async def _transfer(page: Page, edition: Edition, root: Path) -> int:
     return size
 
 
-async def _scratch() -> AsyncIterator[Path]:
+# After browser release, slow readers may overlap the next transfer. Bound
+# their combined scratch to three files plus one active edition page.
+_STAGED: set[Path] = set()
+_MAX_STAGED = 3
+
+
+async def _scratch() -> AsyncIterator[tuple[Path, ExitStack]]:
+    if len(_STAGED) >= _MAX_STAGED:
+        raise HTTPException(503, "EPUB staging busy")
     with TemporaryDirectory(prefix="epub-") as name:
-        yield Path(name)
+        root = Path(name)
+        _STAGED.add(root)
+        try:
+            with ExitStack() as files:
+                yield root, files
+        finally:
+            _STAGED.remove(root)
 
 
 async def deliver(
     edition: Edition,
     request: Request,
-    dep: Annotated[BrowserDepClass, Depends(get_browser, scope="request")],
-    root: Annotated[Path, Depends(_scratch, scope="request")],
+    dep: Annotated[BrowserDepClass, Depends(get_browser, scope="function")],
+    scratch: Annotated[tuple[Path, ExitStack], Depends(_scratch, scope="request")],
 ) -> StreamingResponse:
-    """Hold admission through bounded staging and sending; release on disconnect."""
+    """Release the browser before sending the verified staged file."""
+    root, files = scratch
     task = asyncio.create_task(_transfer(dep.page, edition, root))
     stop = asyncio.create_task(wait_for_disconnect(request))
     try:
@@ -202,10 +267,13 @@ async def deliver(
         stop.cancel()
         await asyncio.gather(task, stop, return_exceptions=True)
 
+    # The generator may still be suspended at yield when the send is cancelled.
+    # Close its handle before removing scratch, even on Windows.
+    stream = files.enter_context((root / "payload").open("rb"))
+
     async def chunks() -> AsyncIterator[bytes]:
-        with (root / "payload").open("rb") as stream:
-            while chunk := stream.read(CHUNK):
-                yield chunk
+        while chunk := stream.read(CHUNK):
+            yield chunk
 
     return StreamingResponse(
         chunks(),

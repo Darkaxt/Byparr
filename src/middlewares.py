@@ -1,3 +1,4 @@
+import asyncio
 import time
 from http import HTTPStatus
 from json import JSONDecodeError
@@ -12,8 +13,34 @@ from src.epub import Edition
 from src.models import LinkRequest
 from src.utils import logger
 
+SEND_SECONDS = 30
+
 
 class LogRequest(BaseHTTPMiddleware):
+    async def __call__(self, scope, receive, send):
+        """Bound the actual downstream send outside BaseHTTPMiddleware's bridge."""
+        if scope["type"] != "http" or scope["path"] != "/v1/epub":
+            return await super().__call__(scope, receive, send)
+        deadline = asyncio.timeout(None)
+
+        async def bounded(message) -> None:
+            if (
+                message["type"] == "http.response.start"
+                and message["status"] == HTTPStatus.OK
+            ):
+                deadline.reschedule(asyncio.get_running_loop().time() + SEND_SECONDS)
+            await send(message)
+
+        try:
+            async with deadline:
+                await super().__call__(scope, receive, bounded)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            # Return with an incomplete response: the server closes the socket.
+            # Never attempt a second status or terminate a partial file as success.
+            logger.warning("EPUB response send deadline exceeded")
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         """Log requests."""
         if request.url.path not in {"/v1", "/v1/epub"} or request.method != "POST":
