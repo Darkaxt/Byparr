@@ -15,10 +15,8 @@ from src.consts import (
     BROWSER_LOCALE,
     BROWSER_QUEUE_LIMIT,
     LOG_LEVEL,
-    PROXY_PASSWORD,
-    PROXY_SERVER,
-    PROXY_USERNAME,
 )
+from src.proxy import select_proxy
 
 solver_logger = logging.getLogger("playwright_captcha")
 solver_logger.handlers.clear()
@@ -94,24 +92,7 @@ async def get_browser(
     http_request: Request = None,
 ) -> AsyncGenerator[BrowserDepClass]:
     """Get InvisiblePlaywright browser instance."""
-    header_server = x_proxy_server
-    header_username = x_proxy_username
-    header_password = x_proxy_password
-
-    proxy_config = None
-
-    if header_server:
-        proxy_config = {
-            "server": header_server,
-            "username": header_username,
-            "password": header_password,
-        }
-    elif PROXY_SERVER:
-        proxy_config = {
-            "server": PROXY_SERVER,
-            "username": PROXY_USERNAME,
-            "password": PROXY_PASSWORD,
-        }
+    proxy_config = select_proxy(x_proxy_server, x_proxy_username, x_proxy_password)
 
     scripted = http_request is not None and getattr(
         http_request.state, "byparr_scripted", False

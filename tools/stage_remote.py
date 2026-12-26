@@ -1,8 +1,10 @@
 """Transfer sources, fixtures and the verified wheel for the offline image."""
 
 import base64
+import os
 from pathlib import Path
 
+from http_wheels import verified_wheels
 from remote_ct import run
 from stage_cleaner import NAME, verified_wheel
 
@@ -14,6 +16,8 @@ paths = [
     *sorted((root / "src").glob("*.py")),
     *sorted((root / "tests").glob("*integration.py")),
     root / "Dockerfile.custom",
+    root / "uv.lock",
+    root / "tools/http_wheels.py",
     root / "compose.custom.yaml",
     *sorted((root / "runtime").glob("patch_*.py")),
 ]
@@ -22,6 +26,8 @@ packet = {
     for p in paths
 }
 packet[NAME] = base64.b64encode(verified_wheel()).decode()
+packet.update({f"http-wheels/{name}": base64.b64encode(data).decode()
+               for name, data in verified_wheels(root / "uv.lock", os.getenv("BYPARR_TARGET_ARCH", "amd64")).items()})
 source = """
 import base64, json, pathlib, subprocess, hashlib
 root=pathlib.Path('/opt/byparr-custom')

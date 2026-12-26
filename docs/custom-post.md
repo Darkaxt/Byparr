@@ -130,3 +130,29 @@ approval. It preserves the qualified runtime and consumer contracts, restores
 the previous qualified service on failure, and removes temporary recovery
 artifacts after verification. See the [October 12 maintenance record](maintenance-2026-10-12.md)
 for the reviewed upstream boundary and current deployment.
+
+### Optional HTTP engine dependency overlay (development stage)
+
+The locked source installation now includes curl-cffi 0.17.1. The existing
+browser remains the only public transport until dispatch is introduced.
+For the immutable-base custom image, stage the four locked wheels (curl-cffi,
+cffi, certifi and pycparser) for the actual target architecture in the disposable
+build context, alongside the existing cleaner wheel:
+
+```bash
+python tools/stage_cleaner.py .
+python tools/http_wheels.py http-wheels --arch amd64
+python tools/http_wheels.py http-wheels --arch amd64 --verify
+# For a Linux ARM64 context use --arch arm64 instead.
+# Build a separate test image only:
+docker build --network=none -f Dockerfile.custom -t byparr-http-test .
+```
+
+The overlay verifier checks the complete set of filenames, byte sizes and
+SHA-256 digests against uv.lock before offline installation. It targets normal
+(non-free-threaded) CPython 3.14 on Linux amd64 or arm64. The existing immutable
+base image digest is unchanged; the overlay includes the newly locked certifi
+version. Operators using the existing disposable CT staging tool can select
+the target with BYPARR_TARGET_ARCH (default amd64). No production container or
+Compose changes are required to prepare the context. A build and browser
+runtime qualification remain part of the final stage.

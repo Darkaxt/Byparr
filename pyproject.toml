@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "API for getting cookies for Cloudflare challenges"
 readme = "README.md"
 dependencies = [
+    "curl-cffi==0.17.1",
     "fastapi[standard]==0.142.*",
     "invisible-playwright>=0.6.1",
     "playwright==1.63.*",

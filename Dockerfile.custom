@@ -7,6 +7,13 @@ RUN cd /tmp && echo 'f93785f536c0a3fd595dabf9fc00aea2d1538ca7953227933576a3586f6
     uv pip install --offline --no-index --no-deps --no-cache --python /app/.venv/bin/python ./lxml_html_clean-0.4.7-py3-none-any.whl && \
     /app/.venv/bin/python -c "import importlib.metadata as m; assert m.version('lxml-html-clean') == '0.4.7'" && \
     rm lxml_html_clean-0.4.7-py3-none-any.whl
+COPY uv.lock /tmp/http-overlay/uv.lock
+COPY tools/http_wheels.py /tmp/http-overlay/http_wheels.py
+COPY http-wheels/ /tmp/http-overlay/wheels/
+RUN /app/.venv/bin/python /tmp/http-overlay/http_wheels.py /tmp/http-overlay/wheels --lock /tmp/http-overlay/uv.lock --verify && \
+    uv pip install --offline --no-index --no-deps --no-cache --python /app/.venv/bin/python /tmp/http-overlay/wheels/*.whl && \
+    /app/.venv/bin/python -c "import curl_cffi, importlib.metadata as m; assert m.version('curl-cffi') == '0.17.1'" && \
+    rm -rf /tmp/http-overlay
 COPY src /app/src
 COPY main.py /app/main.py
 COPY runtime/patch_firefox_redirects.py /app/runtime/patch_firefox_redirects.py

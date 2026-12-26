@@ -19,7 +19,7 @@ from http import HTTPStatus
 from http.cookiejar import Cookie
 from ipaddress import ip_address
 from types import MappingProxyType
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -42,6 +42,10 @@ class ErrorKind(StrEnum):
     BODY_LIMIT = "body_limit"
     UNSUPPORTED_CONTENT = "unsupported_content"
     NETWORK = "network"
+    BUSY = "http_busy"
+    UNAVAILABLE = "http_unavailable"
+    UNSUPPORTED_REQUEST = "unsupported_http_request"
+    INVALID_PROXY = "invalid_http_proxy"
 
 
 _ERRORS = {
@@ -54,6 +58,10 @@ _ERRORS = {
     ErrorKind.BODY_LIMIT: (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "HTTP response exceeds size limit"),
     ErrorKind.UNSUPPORTED_CONTENT: (HTTPStatus.BAD_GATEWAY, "Unsupported binary response"),
     ErrorKind.NETWORK: (HTTPStatus.BAD_GATEWAY, "HTTP transport could not reach the target"),
+    ErrorKind.BUSY: (HTTPStatus.SERVICE_UNAVAILABLE, "HTTP queue full; no request submitted"),
+    ErrorKind.UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "HTTP transport dependency unavailable"),
+    ErrorKind.UNSUPPORTED_REQUEST: (HTTPStatus.UNPROCESSABLE_ENTITY, "Operation requires browser transport"),
+    ErrorKind.INVALID_PROXY: (HTTPStatus.UNPROCESSABLE_ENTITY, "Invalid HTTP transport proxy"),
 }
 
 
@@ -122,8 +130,11 @@ def parse_url(value: str) -> ParsedURL:
         netloc = f"[{host}]" if ":" in host else host
         if port != default_port:
             netloc = f"{netloc}:{port}"
-        path = parsed.path or "/"
-        url = urlunsplit((scheme, netloc, path, parsed.query, ""))
+        # Encode non-ASCII URI components without rewriting existing escapes or
+        # query delimiters; signed query strings keep their original ordering.
+        path = quote(parsed.path or "/", safe="/:@!$&'()*+,;=-._~%[]")
+        query = quote(parsed.query, safe="/?:@!$&'()*+,;=-._~%[]")
+        url = urlunsplit((scheme, netloc, path, query, ""))
     except (ValueError, UnicodeError):
         raise HTTPPolicyError(ErrorKind.INVALID_URL) from None
     return ParsedURL(url, (scheme, host, port), path)
@@ -166,6 +177,19 @@ class RedirectChain:
         self.deadline.require()
         self.current = RequestHop(parse_url(url), method, MappingProxyType(dict(headers)), body)
         self._visited = {(method, self.current.target.url)}
+
+    def observe_url(self, url: str) -> None:
+        """Use the effective URL for relative redirects, without implicit origin changes."""
+        target = parse_url(url)
+        current = self.current
+        if target.origin != current.target.origin:
+            raise HTTPPolicyError(ErrorKind.INVALID_REDIRECT)
+        if target.url != current.target.url:
+            key = current.method, target.url
+            if key in self._visited:
+                raise HTTPPolicyError(ErrorKind.REDIRECT_LOOP)
+            self._visited.add(key)
+            self.current = RequestHop(target, current.method, current.headers, current.body)
 
     def advance(self, status: int, location: str | None) -> RequestHop | None:
         """Return the next hop only for an actual HTTP redirect response."""
@@ -365,7 +389,8 @@ def scoped_cookies(cookies: Iterable[Cookie], urls: Iterable[str], *, now: float
         record = {
             "name": cookie.name, "value": cookie.value, "domain": cookie.domain,
             "path": cookie.path or "/", "expires": cookie.expires if cookie.expires is not None else -1,
-            "httpOnly": any(cookie.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly", "HTTPOnly")),
+            "httpOnly": any(cookie.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly", "HTTPOnly"))
+                        or str(cookie.get_nonstandard_attr("http_only", False)).casefold() == "true",
             "secure": cookie.secure,
         }
         same_site = next((cookie.get_nonstandard_attr(k) for k in ("SameSite", "samesite", "sameSite") if cookie.has_nonstandard_attr(k)), None)

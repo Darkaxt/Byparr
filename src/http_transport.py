@@ -1,0 +1,246 @@
+"""Isolated async HTTP transport. Not yet exposed by the /v1 dispatcher."""
+
+import asyncio
+import re
+import time
+from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from src.http_policy import (
+    MAX_RESPONSE_BYTES,
+    Deadline,
+    Disposition,
+    ErrorKind,
+    HTTPPolicyError,
+    RedirectChain,
+    content_mime,
+    format_response,
+    header,
+    read_bounded,
+    response_disposition,
+    scoped_cookies,
+)
+from src.models import LinkRequest, LinkResponse, Solution
+
+HTTP_USER_AGENT = "Byparr-HTTP/1.0"
+HTTP_CONCURRENCY = 4
+HTTP_QUEUE_LIMIT = 16
+_STREAM_BUFFER_CHUNKS = 8
+
+
+class HTTPAdmission:
+    """Independent bounded HTTP capacity; never reserve a browser slot."""
+
+    def __init__(
+        self, limit: int = HTTP_CONCURRENCY, queue_limit: int = HTTP_QUEUE_LIMIT
+    ):
+        if limit < 1 or queue_limit < 0:
+            raise ValueError("Invalid HTTP admission limits")
+        self._slots = asyncio.Semaphore(limit)
+        self.limit = limit
+        self.queue_limit = queue_limit
+        self.active = 0
+        self.waiting = 0
+
+    @asynccontextmanager
+    async def transaction(self, deadline: Deadline):
+        if self._slots.locked() and self.waiting >= self.queue_limit:
+            raise HTTPPolicyError(ErrorKind.BUSY)
+        self.waiting += 1
+        try:
+            async with asyncio.timeout(deadline.require()):
+                await self._slots.acquire()
+        except TimeoutError:
+            raise HTTPPolicyError(ErrorKind.DEADLINE) from None
+        finally:
+            self.waiting -= 1
+        self.active += 1
+        try:
+            yield
+        finally:
+            self.active -= 1
+            self._slots.release()
+
+    def status(self) -> dict[str, int]:
+        return {
+            "active": self.active,
+            "queued": self.waiting,
+            "limit": self.limit,
+            "queueLimit": self.queue_limit,
+        }
+
+
+http_admission = HTTPAdmission()
+
+
+def _proxy_options(proxy: Mapping[str, str | None] | None) -> dict[str, Any]:
+    if proxy is None:
+        return {}
+    server = proxy.get("server")
+    try:
+        if not server or re.search(r"[\x00-\x20\x7f\\]", server):
+            raise ValueError
+        parsed = urlsplit(server)
+        if (
+            parsed.scheme
+            not in {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port == 0
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError
+    except ValueError:
+        raise HTTPPolicyError(ErrorKind.INVALID_PROXY) from None
+    result: dict[str, Any] = {"proxy": server}
+    username, password = proxy.get("username"), proxy.get("password")
+    if username is not None or password is not None:
+        result["proxy_auth"] = (username or "", password or "")
+    return result
+
+
+def create_session(proxy: Mapping[str, str | None] | None):
+    """A fresh curl_cffi session per API operation, with no ambient proxies or retries."""
+    try:
+        from curl_cffi.requests import AsyncSession
+    except ImportError:
+        raise HTTPPolicyError(ErrorKind.UNAVAILABLE) from None
+    # The HTTP transport is a distinct, honest client identity. No browser
+    # clearance is transplanted between its jar and Firefox's context.
+    return AsyncSession(
+        max_clients=1,
+        trust_env=False,
+        allow_redirects=False,
+        retry=0,
+        verify=True,
+        raise_for_status=False,
+        default_headers=False,
+        headers={"User-Agent": HTTP_USER_AGENT},
+        **_proxy_options(proxy),
+    )
+
+
+@dataclass(frozen=True, repr=False)
+class HTTPExecution:
+    disposition: Disposition
+    response: LinkResponse
+
+
+async def execute_http(
+    request: LinkRequest,
+    *,
+    proxy: Mapping[str, str | None] | None = None,
+    request_id: UUID | str | None = None,
+    deadline: Deadline | None = None,
+    admission: HTTPAdmission | None = None,
+    session_factory: Callable | None = None,
+    body_limit: int = MAX_RESPONSE_BYTES,
+) -> HTTPExecution:
+    """Execute one explicit GET/POST using the same response contract as Byparr.
+
+    No browser acquisition, fallback, clearance replay, persistent shared jar or
+    application-level retry. The caller decides whether a positive interstitial
+    disposition can be handled by another transport; it cannot replay POST here.
+    """
+    if request.has_scripts or request.preflight_url or request.replay_post_on_challenge:
+        raise HTTPPolicyError(ErrorKind.UNSUPPORTED_REQUEST)
+    start = int(time.time() * 1000)
+    deadline = deadline or Deadline(request.max_timeout)
+    admission = admission or http_admission
+    session_factory = session_factory or create_session
+    method = "POST" if request.cmd == "request.post" else "GET"
+    headers = dict(request.headers)
+    body = (request.post_data or "").encode("utf-8") if method == "POST" else None
+    if method == "POST" and not header(headers, "content-type"):
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    chain = RedirectChain(request.url, method, headers, body, deadline)
+    initial = chain.current.target.url
+    # Reject bad proxy options before admitting or constructing the session.
+    _proxy_options(proxy)
+    async with admission.transaction(deadline):
+        timeout = asyncio.timeout(deadline.require())
+        try:
+            async with timeout, session_factory(proxy) as session:
+                while True:
+                    hop = chain.current
+                    async with session.stream(
+                        hop.method,
+                        hop.target.url,
+                        data=hop.body,
+                        headers=dict(hop.headers),
+                        timeout=deadline.require(),
+                        allow_redirects=False,
+                        quote=False,
+                        stream_buffer_chunks=_STREAM_BUFFER_CHUNKS,
+                    ) as upstream:
+                        chain.observe_url(upstream.url)
+                        status = upstream.status_code
+                        target_headers = dict(upstream.headers)
+                        if (
+                            chain.advance(
+                                status, header(target_headers, "location") or None
+                            )
+                            is not None
+                        ):
+                            # Close the redirect body before initiating the next hop.
+                            continue
+                        media = content_mime(
+                            header(target_headers, "content-type", "text/html")
+                        )
+                        if request.return_only_cookies and media != "text/html":
+                            data = b""
+                        else:
+                            if not request.return_only_cookies and media in {
+                                "application/octet-stream",
+                                "application/epub+zip",
+                            }:
+                                raise HTTPPolicyError(ErrorKind.UNSUPPORTED_CONTENT)
+                            data = await read_bounded(
+                                upstream.aiter_content(),
+                                deadline,
+                                limit=body_limit,
+                                content_length=header(target_headers, "content-length"),
+                            )
+                        disposition = response_disposition(
+                            status, target_headers, body=data
+                        )
+                        content_type, content = format_response(
+                            data,
+                            target_headers,
+                            cookies_only=request.return_only_cookies,
+                        )
+                    # Snapshot cookies after the streaming response is closed so
+                    # all accepted cookie changes from the hop have settled.
+                    final = chain.current.target.url
+                    cookies = scoped_cookies(session.cookies.jar, (initial, final))
+                    result = LinkResponse(
+                        request_id=request_id or request.request_id,
+                        start_timestamp=start,
+                        message="Success",
+                        solution=Solution(
+                            url=final,
+                            status=status,
+                            headers=target_headers,
+                            user_agent=HTTP_USER_AGENT,
+                            response=content,
+                            cookies=cookies,
+                            content_type=content_type,
+                        ),
+                    )
+                    deadline.require()
+                    return HTTPExecution(disposition, result)
+        except TimeoutError:
+            raise HTTPPolicyError(
+                ErrorKind.DEADLINE if timeout.expired() else ErrorKind.NETWORK
+            ) from None
+        except OSError, ValueError:
+            # Native client exceptions can contain target URLs, cookies, or
+            # proxy credentials. Never expose or log their raw diagnostic.
+            raise HTTPPolicyError(ErrorKind.NETWORK) from None
