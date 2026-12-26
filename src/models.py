@@ -26,6 +26,15 @@ MAX_HEADER_BYTES = 16384
 MAX_SCRIPT_BYTES = 65536
 
 
+def check_header(name: str, value: str) -> None:
+    """Refuse anything that could split or smuggle a request header."""
+    if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name) or any(
+        c in value for c in "\r\n\0"
+    ):
+        message = "Invalid header name or value"
+        raise ValueError(message)
+
+
 class LinkRequest(BaseModel):
     model_config = {"populate_by_name": True}
     request_id: UUID | None = Field(default=None, alias="requestId")
@@ -142,11 +151,7 @@ class LinkRequest(BaseModel):
             message = "headers exceed 16 KiB"
             raise ValueError(message)
         for key, value in self.headers.items():
-            if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key) or any(
-                c in value for c in "\r\n\0"
-            ):
-                message = "Invalid header name or value"
-                raise ValueError(message)
+            check_header(key, value)
             if key.lower() in forbidden or key.lower().startswith(("sec-", "proxy-")):
                 message = "Browser-owned headers cannot be overridden"
                 raise ValueError(message)

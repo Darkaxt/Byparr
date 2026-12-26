@@ -2,9 +2,8 @@ import asyncio
 import contextlib
 import time
 import warnings
-from collections.abc import Coroutine
 from http import HTTPStatus
-from typing import Annotated, Any
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,7 +13,7 @@ from playwright.async_api import Frame, Response, Route
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from starlette.responses import JSONResponse
 
-from src.admission import wait_for_disconnect
+from src.admission import run_until_disconnect, wait_for_disconnect
 from src.challenge import (
     challenge_present,
     edgeone_verification_present,
@@ -34,6 +33,7 @@ from src.models import (
     Solution,
 )
 from src.proxy import select_proxy
+from src.relay import relay_admission
 from src.scripting import BrowserScript
 from src.utils import (
     BrowserDepClass,
@@ -64,6 +64,7 @@ async def readiness() -> dict[str, object]:
         "version": VERSION,
         "browser": browser_admission.status(),
         "http": http_admission.status(),
+        "relay": relay_admission.status(),
     }
 
 
@@ -128,7 +129,7 @@ async def dispatch_item(
     )
     try:
         deadline = Deadline(request.max_timeout)
-        result = await _execute_with_disconnect(
+        result = await run_until_disconnect(
             execute_http(
                 request, proxy=proxy, request_id=request_id, deadline=deadline
             ),
@@ -146,7 +147,7 @@ async def dispatch_item(
         # this one deadline; legacy browser-only queue timing is unchanged.
         async with asyncio.timeout(deadline.require()):
             async with browser() as dep:
-                response = await _execute_with_disconnect(
+                response = await run_until_disconnect(
                     read_item(request, dep, http_request, timer=deadline),
                     http_request,
                 )
@@ -156,30 +157,6 @@ async def dispatch_item(
         raise HTTPException(error.status_code, str(error)) from None
     except TimeoutError:
         raise HTTPException(408, "HTTP-first operation exceeded maxTimeout") from None
-
-
-async def _execute_with_disconnect[T](
-    operation: Coroutine[Any, Any, T], http_request: Request | None
-) -> T:
-    """Cancel HTTP work or active fallback if the ASGI client disconnects."""
-    if http_request is None:
-        return await operation
-    task = asyncio.create_task(operation)
-    disconnect = asyncio.create_task(wait_for_disconnect(http_request))
-    try:
-        done, _ = await asyncio.wait(
-            (task, disconnect), return_when=asyncio.FIRST_COMPLETED
-        )
-        if disconnect in done:
-            disconnect.result()
-            raise HTTPException(499, "Client disconnected from transport operation")
-        return await task
-    finally:
-        for pending in (task, disconnect):
-            if not pending.done():
-                pending.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await pending
 
 
 async def read_item(

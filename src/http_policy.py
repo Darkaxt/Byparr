@@ -57,6 +57,8 @@ class ErrorKind(StrEnum):
     UNAVAILABLE = "http_unavailable"
     UNSUPPORTED_REQUEST = "unsupported_http_request"
     INVALID_PROXY = "invalid_http_proxy"
+    NON_PUBLIC = "non_public_target"
+    CHALLENGE = "challenge"
 
 
 _ERRORS = {
@@ -99,6 +101,14 @@ _ERRORS = {
     ErrorKind.INVALID_PROXY: (
         HTTPStatus.UNPROCESSABLE_ENTITY,
         "Invalid HTTP transport proxy",
+    ),
+    ErrorKind.NON_PUBLIC: (
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        "Target address is not public",
+    ),
+    ErrorKind.CHALLENGE: (
+        HTTPStatus.REQUEST_TIMEOUT,
+        "Challenge not solved in time",
     ),
 }
 
@@ -239,7 +249,9 @@ class RedirectChain:
         deadline: Deadline,
     ):
         """Start tracking the normalized original request."""
-        if method not in {"GET", "POST"} or (method == "GET" and body is not None):
+        if method not in {"GET", "HEAD", "POST"} or (
+            method != "POST" and body is not None
+        ):
             message = "Invalid HTTP method or body"
             raise ValueError(message)
         self.deadline = deadline

@@ -44,7 +44,7 @@ def test_zip64_member_without_archive_locator(tmp_path):
 async def test_stalled_asgi_send_releases_browser_and_scratch(monkeypatch):
     """Block the actual server send, not the chunk producer inside middleware."""
     monkeypatch.setenv("BYPARR_EPUB_ORIGIN", ORIGIN)
-    monkeypatch.setattr(middlewares, "SEND_SECONDS", 0.1, raising=False)
+    monkeypatch.setitem(middlewares.SEND_SECONDS, "/v1/epub", 0.1)
     released = asyncio.Event()
     stalled = asyncio.Event()
     roots = []

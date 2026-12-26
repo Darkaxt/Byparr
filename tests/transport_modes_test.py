@@ -13,7 +13,7 @@ from fastapi import HTTPException, Request
 from starlette.testclient import TestClient
 
 from main import app
-from src.endpoints import _execute_with_disconnect
+from src.admission import run_until_disconnect
 from src.http_policy import Disposition, ErrorKind, HTTPPolicyError
 from src.http_transport import HTTPAdmission, HTTPExecution
 from src.models import LinkResponse, Solution
@@ -256,7 +256,7 @@ async def test_disconnect_cancels_operation_and_releases_admission():
         return {"type": "http.disconnect"}
 
     request = Request({"type": "http"}, receive=receive)
-    task = asyncio.create_task(_execute_with_disconnect(operation(), request))
+    task = asyncio.create_task(run_until_disconnect(operation(), request))
     await ready.wait()
     disconnect.set()
     with pytest.raises(HTTPException) as error:

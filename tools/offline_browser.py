@@ -34,12 +34,21 @@ FIXTURES = (
 )
 
 
+def active_interfaces(root: Path = Path("/sys/class/net")) -> set[str]:
+    """List interfaces that are up; sysfs also holds control files and idle tunnels."""
+    return {
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir() and int((entry / "flags").read_text(), 16) & 1
+    }
+
+
 @contextmanager
 def offline_browser(binary: Path, *, true_headless: bool = False):
     """Use real Firefox with fixture locale/timezone; require isolated networking."""
     # Refuse to launch in an ordinary network namespace. The Python guard
     # alone cannot constrain native browser/helper traffic.
-    if {entry.name for entry in Path("/sys/class/net").iterdir()} != {"lo"}:
+    if active_interfaces() - {"lo"}:
         message = (
             "Offline browser fixtures require a loopback-only Linux network namespace"
         )

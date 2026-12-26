@@ -12,6 +12,7 @@ from src.consts import HOST, LOG_LEVEL, PORT, VERSION
 from src.endpoints import health_check, router
 from src.middlewares import LogRequest
 from src.owui import router as owui_router
+from src.relay import router as relay_router
 from src.utils import get_browser, logger
 
 LOG_LEVEL_NAME = logging.getLevelName(LOG_LEVEL).lower()
@@ -25,6 +26,7 @@ app.add_middleware(LogRequest)
 
 app.include_router(router=router)
 app.include_router(router=owui_router)
+app.include_router(router=relay_router)
 
 
 async def init():

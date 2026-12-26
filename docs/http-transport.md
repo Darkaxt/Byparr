@@ -39,6 +39,50 @@ mode is a generic CAPTCHA solver. The existing per-request proxy headers
 (`X-Proxy-Server`, `X-Proxy-Username`, `X-Proxy-Password`) override the complete
 configured proxy identity. HTTP does not inherit ambient proxy variables.
 
+## Relay: pages and images through a solved clearance
+
+`POST /v1/relay` lets a client on another network read a challenged site,
+images included. `/v1` cannot do that: a clearance cookie is only valid from the
+address that solved it. The relay therefore solves once in the browser, keeps
+the `cf_clearance` cookie and user agent in memory, and fetches everything with
+a native client that has Firefox's TLS and HTTP/2 fingerprint.
+
+```json
+{"url":"https://example.test/page/1.webp","headers":{"Referer":"https://example.test/"},"maxTimeout":60000}
+```
+
+| Field | Meaning |
+|---|---|
+| `url` | Absolute http(s) URL on a public host |
+| `method` | `GET` (default), `HEAD` or `POST` |
+| `headers` | At most 64 and 16 KiB. The solver's own `User-Agent`, `Host`, `Content-Length`, `Connection`, `Accept-Encoding` and other connection headers win. `Cookie` is merged under the clearance |
+| `body` | Base64, POST only, at most 1 MiB decoded |
+| `maxTimeout` | 1000 to 180000 milliseconds until the response starts, including queue and solve |
+
+Success is always HTTP 200 with the exact decoded bytes. The target's answer is
+in `X-Relay-Status`, `X-Relay-Url` (after redirects) and `X-Relay-Headers`,
+base64 of a JSON array of `[name, value]` pairs without the clearance cookie and
+transfer headers. The outer `Content-Type` is always `application/octet-stream`.
+Any other status is a relay failure with `detail`: 408 not solved or not
+answered in time, 413 over 64 MiB, 422 invalid request or non-public target, 502
+unreachable target or refused redirect, 503 queue full. A response that fails
+midway is cut off, never ended as if it were complete.
+
+- One browser solve per site, shared by simultaneous requests, only when the
+  target answers `cf-mitigated: challenge`. It uses the ordinary browser FIFO
+  and stops when nobody waits for it. Other relay requests never use the browser.
+- A challenged request was not processed, so only that hop is sent again. A form
+  that already redirected is not resubmitted.
+- Every hop is resolved once, refused if any address is private, loopback,
+  link-local, shared (100.64.0.0/10) or multicast, and connected to the checked
+  address. The redirect rules below apply; across origins `Referer` is reduced
+  to its origin and other caller headers are dropped.
+- Eight active fetches and 64 waiting, shown as `relay` in `/ready`. A stalled
+  reader is cut off 120 seconds after its response started.
+- Clearances are for at most 64 sites and disappear on restart. Nothing is
+  written to disk; URLs, cookies and bodies are not logged. `X-Proxy-*` headers
+  are refused, because a clearance belongs to the configured exit address.
+
 ## Execution and monitoring
 
 - Redirects are explicit HTTP redirects. Cycle detection and the total deadline

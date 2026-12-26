@@ -112,7 +112,8 @@ class HTTPAdmission:
 http_admission = HTTPAdmission()
 
 
-def _proxy_options(proxy: Mapping[str, str | None] | None) -> dict[str, Any]:
+def proxy_options(proxy: Mapping[str, str | None] | None) -> dict[str, Any]:
+    """Validate one selected proxy and map it to native client options."""
     if proxy is None:
         return {}
     server = proxy.get("server")
@@ -159,7 +160,7 @@ def create_session(proxy: Mapping[str, str | None] | None):
         raise_for_status=False,
         default_headers=False,
         headers={"User-Agent": HTTP_USER_AGENT},
-        **_proxy_options(proxy),
+        **proxy_options(proxy),
     )
 
 
@@ -200,7 +201,7 @@ async def execute_http(
     chain = RedirectChain(request.url, method, headers, body, deadline)
     initial = chain.current.target.url
     # Reject bad proxy options before admitting or constructing the session.
-    _proxy_options(proxy)
+    proxy_options(proxy)
     async with admission.transaction(
         deadline,
         str(request_id or request.request_id)

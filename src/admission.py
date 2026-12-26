@@ -3,7 +3,9 @@
 import asyncio
 import contextlib
 from collections import deque
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import HTTPException, Request
 
@@ -12,6 +14,30 @@ async def wait_for_disconnect(request: Request) -> None:
     """Wait for the actual ASGI event without polling or a queue deadline."""
     while (await request.receive())["type"] != "http.disconnect":
         pass
+
+
+async def run_until_disconnect[T](
+    operation: Coroutine[Any, Any, T], http_request: Request | None
+) -> T:
+    """Cancel HTTP work or active fallback if the ASGI client disconnects."""
+    if http_request is None:
+        return await operation
+    task = asyncio.create_task(operation)
+    disconnect = asyncio.create_task(wait_for_disconnect(http_request))
+    try:
+        done, _ = await asyncio.wait(
+            (task, disconnect), return_when=asyncio.FIRST_COMPLETED
+        )
+        if disconnect in done:
+            disconnect.result()
+            raise HTTPException(499, "Client disconnected from transport operation")
+        return await task
+    finally:
+        for pending in (task, disconnect):
+            if not pending.done():
+                pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await pending
 
 
 class BrowserAdmission:

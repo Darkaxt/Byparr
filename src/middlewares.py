@@ -14,7 +14,8 @@ from src.epub import Edition
 from src.models import LinkRequest
 from src.utils import logger
 
-SEND_SECONDS = 30
+# Streamed deliveries: a stalled reader must not hold its slot or scratch.
+SEND_SECONDS = {"/v1/epub": 30, "/v1/relay": 120}
 
 
 class LogRequest(BaseHTTPMiddleware):
@@ -38,27 +39,33 @@ class LogRequest(BaseHTTPMiddleware):
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
         """Bound the actual downstream send outside BaseHTTPMiddleware's bridge."""
-        if scope["type"] != "http" or scope["path"] != "/v1/epub":
+        if scope["type"] != "http" or scope["path"] not in SEND_SECONDS:
             return await super().__call__(scope, receive, send)
         deadline = asyncio.timeout(None)
+        limit = SEND_SECONDS[scope["path"]]
 
         async def bounded(message) -> None:
             if (
                 message["type"] == "http.response.start"
                 and message["status"] == HTTPStatus.OK
             ):
-                deadline.reschedule(asyncio.get_running_loop().time() + SEND_SECONDS)
+                deadline.reschedule(asyncio.get_running_loop().time() + limit)
             await send(message)
 
         try:
             async with deadline:
-                await super().__call__(scope, receive, bounded)
+                if scope["path"] == "/v1/relay":
+                    # BaseHTTPMiddleware ends a failed stream as if it were
+                    # complete. The relay needs neither its log nor its ID.
+                    await self.app(scope, receive, bounded)
+                else:
+                    await super().__call__(scope, receive, bounded)
         except TimeoutError:
             if not deadline.expired():
                 raise
             # Return with an incomplete response: the server closes the socket.
             # Never attempt a second status or terminate a partial file as success.
-            logger.warning("EPUB response send deadline exceeded")
+            logger.warning("Response send deadline exceeded")
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         """Log requests."""
