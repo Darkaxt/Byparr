@@ -24,12 +24,15 @@ from src.challenge import (
 from src.consts import VERSION
 from src.content import build_response_content
 from src.epub import deliver
+from src.http_policy import Deadline, Disposition, HTTPPolicyError
+from src.http_transport import execute_http, http_admission
 from src.models import (
     HealthcheckResponse,
     LinkRequest,
     LinkResponse,
     Solution,
 )
+from src.proxy import select_proxy
 from src.scripting import BrowserScript
 from src.utils import (
     BrowserDepClass,
@@ -55,13 +58,20 @@ BrowserFactoryDep = Annotated[BrowserFactory, Depends(get_browser_factory)]
 @router.get("/ready")
 async def readiness() -> dict[str, object]:
     """Report API readiness without browser launch or external traffic."""
-    return {"status": "ok", "version": VERSION, "browser": browser_admission.status()}
+    return {
+        "status": "ok",
+        "version": VERSION,
+        "browser": browser_admission.status(),
+        "http": http_admission.status(),
+    }
 
 
 @router.get("/queue/{request_id}")
 async def queue_feedback(request_id: UUID) -> JSONResponse:
     """Return this live request's current position without using a browser."""
-    feedback = browser_admission.feedback(str(request_id))
+    feedback = browser_admission.feedback(str(request_id)) or http_admission.feedback(
+        str(request_id)
+    )
     headers = {"Cache-Control": "no-store"}
     if feedback is None:
         raise HTTPException(404, "Request not tracked", headers=headers)
@@ -96,16 +106,85 @@ async def health_check(sb: BrowserDep):
 async def dispatch_item(
     request: LinkRequest, browser: BrowserFactoryDep, http_request: Request = None
 ) -> LinkResponse:
-    """Handle POST requests."""
-    # The browser is currently the only transport. Acquire its existing lease
-    # here, not in FastAPI dependency setup; later transports can return before
-    # touching the browser FIFO. Cleanup still precedes response serialization.
-    async with browser() as dep:
-        return await read_item(request, dep, http_request)
+    """Select the requested transport before acquiring a browser lease."""
+    if request.transport == "browser" or (
+        request.transport == "auto"
+        and (request.cmd != "request.get" or request.has_scripts)
+    ):
+        async with browser() as dep:
+            return await read_item(request, dep, http_request)
+
+    request_id = (
+        getattr(http_request.state, "byparr_request_id", None)
+        if http_request
+        else request.request_id
+    )
+    headers = http_request.headers if http_request else {}
+    proxy = select_proxy(
+        headers.get("x-proxy-server"),
+        headers.get("x-proxy-username"),
+        headers.get("x-proxy-password"),
+    )
+    try:
+        deadline = Deadline(request.max_timeout)
+        result = await _execute_with_disconnect(
+            execute_http(
+                request, proxy=proxy, request_id=request_id, deadline=deadline
+            ),
+            http_request,
+        )
+        if (
+            request.transport == "http"
+            or result.disposition != Disposition.BROWSER_REQUIRED
+        ):
+            return result.response
+
+        # Only an eligible GET reached this point. Keep the original URL and
+        # selected proxy, but never transplant HTTP cookies into Firefox.
+        # The HTTP queue, redirects and subsequent browser acquisition share
+        # this one deadline; legacy browser-only queue timing is unchanged.
+        async with asyncio.timeout(deadline.require()):
+            async with browser() as dep:
+                response = await _execute_with_disconnect(
+                    read_item(request, dep, http_request, timer=deadline),
+                    http_request,
+                )
+                response.start_timestamp = result.response.start_timestamp
+                return response
+    except HTTPPolicyError as error:
+        raise HTTPException(error.status_code, str(error)) from None
+    except TimeoutError:
+        raise HTTPException(408, "HTTP-first operation exceeded maxTimeout") from None
+
+
+async def _execute_with_disconnect(operation, http_request: Request | None):
+    """Cancel HTTP work or active fallback if the ASGI client disconnects."""
+    if http_request is None:
+        return await operation
+    task = asyncio.create_task(operation)
+    disconnect = asyncio.create_task(wait_for_disconnect(http_request))
+    try:
+        done, _ = await asyncio.wait(
+            (task, disconnect), return_when=asyncio.FIRST_COMPLETED
+        )
+        if disconnect in done:
+            disconnect.result()
+            raise HTTPException(499, "Client disconnected from transport operation")
+        return await task
+    finally:
+        for pending in (task, disconnect):
+            if not pending.done():
+                pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await pending
 
 
 async def read_item(
-    request: LinkRequest, dep: BrowserDepClass, http_request: Request = None
+    request: LinkRequest,
+    dep: BrowserDepClass,
+    http_request: Request = None,
+    *,
+    timer: TimeoutTimer | Deadline | None = None,
 ) -> LinkResponse:
     """Execute a request in an acquired browser context."""
     request_id = (
@@ -116,7 +195,7 @@ async def read_item(
         result.request_id = UUID(request_id) if request_id else None
         return result
     start_time = int(time.time() * 1000)
-    timer = TimeoutTimer(duration=request.max_timeout)
+    timer = timer or TimeoutTimer(duration=request.max_timeout)
     request.url = request.url.replace('"', "").strip()
 
     navigation_responses: list[Response] = []

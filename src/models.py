@@ -34,6 +34,10 @@ class LinkRequest(BaseModel):
         default="request.get",
         description="Browser navigation command: request.get or request.post.",
     )
+    transport: Literal["browser", "http", "auto"] = Field(
+        default="browser",
+        description="Browser by default; opt into isolated HTTP or HTTP-first eligible GET.",
+    )
     url: str = Field(pattern=r"^https?://", default="https://")
     post_data: str | None = Field(
         default=None, alias="postData", max_length=1024 * 1024
@@ -75,6 +79,17 @@ class LinkRequest(BaseModel):
         if self.has_scripts and self.max_timeout <= 0:
             message = "Scripting requires a positive maxTimeout"
             raise ValueError(message)
+        return self
+
+    @model_validator(mode="after")
+    def validate_transport(self) -> LinkRequest:
+        """Explicit HTTP cannot execute browser-only operations."""
+        if self.transport == "http" and (
+            self.has_scripts or self.preflight_url or self.replay_post_on_challenge
+        ):
+            raise ValueError("Selected operation requires browser transport")
+        if self.transport != "browser" and self.max_timeout <= 0:
+            raise ValueError("Optional transports require positive maxTimeout")
         return self
 
     @model_validator(mode="after")

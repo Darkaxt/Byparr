@@ -17,7 +17,21 @@ SEND_SECONDS = 30
 
 
 class LogRequest(BaseHTTPMiddleware):
+    def __init__(self, app):
+        super().__init__(app)
+        self._request_ids: set[str] = set()
+
     async def __call__(self, scope, receive, send):
+        # Keep the canonical ID reserved across either transport, including the
+        # whole EPUB response stream and all cancellation/cleanup paths.
+        try:
+            return await self._call_with_send_deadline(scope, receive, send)
+        finally:
+            tracked = scope.get("state", {}).pop("byparr_registered_request_id", None)
+            if tracked is not None:
+                self._request_ids.discard(tracked)
+
+    async def _call_with_send_deadline(self, scope, receive, send):
         """Bound the actual downstream send outside BaseHTTPMiddleware's bridge."""
         if scope["type"] != "http" or scope["path"] != "/v1/epub":
             return await super().__call__(scope, receive, send)
@@ -64,6 +78,14 @@ class LogRequest(BaseHTTPMiddleware):
             )
         request.state.byparr_request_id = str(request_body.request_id or uuid4())
         request_id = request.state.byparr_request_id
+        if request_id in self._request_ids:
+            return JSONResponse(
+                {"detail": "Request ID already active or queued"},
+                status_code=409,
+                headers={"X-Request-ID": request_id},
+            )
+        self._request_ids.add(request_id)
+        request.state.byparr_registered_request_id = request_id
         logger.info("Starting request %s", request_id)
         response = await call_next(request)
         response.headers["X-Request-ID"] = request.state.byparr_request_id

@@ -1,4 +1,4 @@
-"""Isolated async HTTP transport. Not yet exposed by the /v1 dispatcher."""
+"""Isolated async HTTP transport with independent admission."""
 
 import asyncio
 import re
@@ -43,26 +43,55 @@ class HTTPAdmission:
         self._slots = asyncio.Semaphore(limit)
         self.limit = limit
         self.queue_limit = queue_limit
-        self.active = 0
-        self.waiting = 0
+        self._active: dict[object, str | None] = {}
+        self._waiting: dict[object, str | None] = {}
+
+    @property
+    def active(self) -> int:
+        return len(self._active)
+
+    @property
+    def waiting(self) -> int:
+        return len(self._waiting)
+
+    def feedback(self, request_id: str) -> dict[str, str | int] | None:
+        """Report an admitted HTTP operation without retaining history."""
+        if request_id in self._active.values():
+            state, position = "active", 0
+        elif request_id in self._waiting.values():
+            state, position = (
+                "queued",
+                list(self._waiting.values()).index(request_id) + 1,
+            )
+        else:
+            return None
+        return {
+            "requestId": request_id,
+            "state": state,
+            "position": position,
+            "total": self.waiting,
+            "queueLimit": self.queue_limit,
+            "transport": "http",
+        }
 
     @asynccontextmanager
-    async def transaction(self, deadline: Deadline):
+    async def transaction(self, deadline: Deadline, request_id: str | None = None):
         if self._slots.locked() and self.waiting >= self.queue_limit:
             raise HTTPPolicyError(ErrorKind.BUSY)
-        self.waiting += 1
+        ticket = object()
+        self._waiting[ticket] = request_id
         try:
             async with asyncio.timeout(deadline.require()):
                 await self._slots.acquire()
         except TimeoutError:
             raise HTTPPolicyError(ErrorKind.DEADLINE) from None
         finally:
-            self.waiting -= 1
-        self.active += 1
+            del self._waiting[ticket]
+        self._active[ticket] = request_id
         try:
             yield
         finally:
-            self.active -= 1
+            del self._active[ticket]
             self._slots.release()
 
     def status(self) -> dict[str, int]:
@@ -164,7 +193,12 @@ async def execute_http(
     initial = chain.current.target.url
     # Reject bad proxy options before admitting or constructing the session.
     _proxy_options(proxy)
-    async with admission.transaction(deadline):
+    async with admission.transaction(
+        deadline,
+        str(request_id or request.request_id)
+        if (request_id or request.request_id)
+        else None,
+    ):
         timeout = asyncio.timeout(deadline.require())
         try:
             async with timeout, session_factory(proxy) as session:
