@@ -131,10 +131,9 @@ the previous qualified service on failure, and removes temporary recovery
 artifacts after verification. See the [October 12 maintenance record](maintenance-2026-10-12.md)
 for the reviewed upstream boundary and current deployment.
 
-### Optional HTTP engine dependency overlay (development stage)
+### Optional HTTP engine dependency overlay
 
-The locked source installation now includes curl-cffi 0.17.1. The existing
-browser remains the only public transport until dispatch is introduced.
+The locked source installation now includes curl-cffi 0.17.1. The existing browser remains the default; the isolated HTTP engine is opt-in.
 For the immutable-base custom image, stage the four locked wheels (curl-cffi,
 cffi, certifi and pycparser) for the actual target architecture in the disposable
 build context, alongside the existing cleaner wheel:

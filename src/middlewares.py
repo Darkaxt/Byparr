@@ -8,6 +8,7 @@ from fastapi import HTTPException, Request
 from pydantic import ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from src.epub import Edition
 from src.models import LinkRequest
@@ -17,11 +18,13 @@ SEND_SECONDS = 30
 
 
 class LogRequest(BaseHTTPMiddleware):
-    def __init__(self, app):
+    def __init__(self, app: ASGIApp):
+        """Own canonical IDs for the lifetime of an ASGI request."""
         super().__init__(app)
         self._request_ids: set[str] = set()
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Release the reserved ID on every response or cancellation."""
         # Keep the canonical ID reserved across either transport, including the
         # whole EPUB response stream and all cancellation/cleanup paths.
         try:
@@ -31,7 +34,9 @@ class LogRequest(BaseHTTPMiddleware):
             if tracked is not None:
                 self._request_ids.discard(tracked)
 
-    async def _call_with_send_deadline(self, scope, receive, send):
+    async def _call_with_send_deadline(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:
         """Bound the actual downstream send outside BaseHTTPMiddleware's bridge."""
         if scope["type"] != "http" or scope["path"] != "/v1/epub":
             return await super().__call__(scope, receive, send)

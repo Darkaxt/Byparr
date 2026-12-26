@@ -38,8 +38,10 @@ class HTTPAdmission:
     def __init__(
         self, limit: int = HTTP_CONCURRENCY, queue_limit: int = HTTP_QUEUE_LIMIT
     ):
+        """Set capacity for active requests and waiting tickets."""
         if limit < 1 or queue_limit < 0:
-            raise ValueError("Invalid HTTP admission limits")
+            message = "Invalid HTTP admission limits"
+            raise ValueError(message)
         self._slots = asyncio.Semaphore(limit)
         self.limit = limit
         self.queue_limit = queue_limit
@@ -48,10 +50,12 @@ class HTTPAdmission:
 
     @property
     def active(self) -> int:
+        """Return the active transaction count."""
         return len(self._active)
 
     @property
     def waiting(self) -> int:
+        """Return the waiting ticket count."""
         return len(self._waiting)
 
     def feedback(self, request_id: str) -> dict[str, str | int] | None:
@@ -76,6 +80,7 @@ class HTTPAdmission:
 
     @asynccontextmanager
     async def transaction(self, deadline: Deadline, request_id: str | None = None):
+        """Acquire and release one slot, bounded by the shared deadline."""
         if self._slots.locked() and self.waiting >= self.queue_limit:
             raise HTTPPolicyError(ErrorKind.BUSY)
         ticket = object()
@@ -95,6 +100,7 @@ class HTTPAdmission:
             self._slots.release()
 
     def status(self) -> dict[str, int]:
+        """Report only the aggregate HTTP queue counts."""
         return {
             "active": self.active,
             "queued": self.waiting,
@@ -112,7 +118,7 @@ def _proxy_options(proxy: Mapping[str, str | None] | None) -> dict[str, Any]:
     server = proxy.get("server")
     try:
         if not server or re.search(r"[\x00-\x20\x7f\\]", server):
-            raise ValueError
+            raise ValueError  # noqa: TRY301 - redact proxy details below
         parsed = urlsplit(server)
         if (
             parsed.scheme
@@ -125,7 +131,7 @@ def _proxy_options(proxy: Mapping[str, str | None] | None) -> dict[str, Any]:
             or parsed.query
             or parsed.fragment
         ):
-            raise ValueError
+            raise ValueError  # noqa: TRY301 - redact proxy details below
     except ValueError:
         raise HTTPPolicyError(ErrorKind.INVALID_PROXY) from None
     result: dict[str, Any] = {"proxy": server}
@@ -136,9 +142,10 @@ def _proxy_options(proxy: Mapping[str, str | None] | None) -> dict[str, Any]:
 
 
 def create_session(proxy: Mapping[str, str | None] | None):
-    """A fresh curl_cffi session per API operation, with no ambient proxies or retries."""
+    """Create a fresh curl_cffi session per operation, with no ambient proxies or retries."""
     try:
-        from curl_cffi.requests import AsyncSession
+        # Load the optional engine lazily.
+        from curl_cffi.requests import AsyncSession  # noqa: PLC0415
     except ImportError:
         raise HTTPPolicyError(ErrorKind.UNAVAILABLE) from None
     # The HTTP transport is a distinct, honest client identity. No browser
@@ -172,7 +179,8 @@ async def execute_http(
     session_factory: Callable | None = None,
     body_limit: int = MAX_RESPONSE_BYTES,
 ) -> HTTPExecution:
-    """Execute one explicit GET/POST using the same response contract as Byparr.
+    """
+    Execute one explicit GET/POST using the same response contract as Byparr.
 
     No browser acquisition, fallback, clearance replay, persistent shared jar or
     application-level retry. The caller decides whether a positive interstitial

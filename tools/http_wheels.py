@@ -1,5 +1,7 @@
 """Stage or verify the exact locked HTTP wheel overlay for Linux CPython 3.14."""
 
+# ruff: noqa: INP001, D103, TRY003, T201 - standalone fixture/operator conventions.
+
 import argparse
 import hashlib
 import platform

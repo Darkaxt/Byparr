@@ -2,8 +2,9 @@ import asyncio
 import contextlib
 import time
 import warnings
+from collections.abc import Coroutine
 from http import HTTPStatus
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -157,7 +158,9 @@ async def dispatch_item(
         raise HTTPException(408, "HTTP-first operation exceeded maxTimeout") from None
 
 
-async def _execute_with_disconnect(operation, http_request: Request | None):
+async def _execute_with_disconnect[T](
+    operation: Coroutine[Any, Any, T], http_request: Request | None
+) -> T:
     """Cancel HTTP work or active fallback if the ASGI client disconnects."""
     if http_request is None:
         return await operation

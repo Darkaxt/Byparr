@@ -1,5 +1,7 @@
 """Real curl-cffi requests against an isolated, local fixture."""
 
+# ruff: noqa: C901, D103, ANN202, ANN002, SIM105 - standalone fixture/operator conventions.
+
 import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

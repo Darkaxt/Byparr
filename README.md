@@ -11,6 +11,9 @@ All callers now wait transactionally, with no request flag. See the
 [admission contract and verification](docs/transactional-admission-spec.md).
 Use [per-request queue feedback](docs/queue-feedback.md) to query a waiting
 operation's current position without resubmitting it.
+Optional `transport: "http"` and `transport: "auto"` provide a lightweight
+HTTP path without changing the default browser behaviour. See the
+[HTTP transport contract and qualification](docs/http-transport.md).
 Upstream usage instructions are retained below.
 
 <p align="center">

@@ -1,5 +1,7 @@
 """API contracts and cancellation across opt-in and legacy transports."""
 
+# ruff: noqa: D103, ANN202, ANN002, ANN003, F811, PLR2004, PT018, ASYNC110, PLC0415, ARG001 - standalone fixture/operator conventions.
+
 import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch

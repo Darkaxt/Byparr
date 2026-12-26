@@ -1,4 +1,5 @@
-"""Transport-independent HTTP request, redirect and bounded-response rules.
+"""
+Transport-independent HTTP request, redirect and bounded-response rules.
 
 No network client, browser, global session or service-specific solver is used
 here. The caller owns transport I/O and must apply the remaining deadline to
@@ -21,12 +22,22 @@ from ipaddress import ip_address
 from types import MappingProxyType
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
+MAX_DNS_NAME_LENGTH = 253
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
-_BODY_HEADERS = frozenset({
-    "content-type", "content-length", "content-encoding", "content-language",
-    "content-location", "content-md5", "transfer-encoding", "digest", "expect",
-})
+_BODY_HEADERS = frozenset(
+    {
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "content-language",
+        "content-location",
+        "content-md5",
+        "transfer-encoding",
+        "digest",
+        "expect",
+    }
+)
 # An arbitrary caller-defined header (e.g. X-API-Key) may also carry secrets.
 # Retain only clearly non-credential-bearing negotiation headers cross-origin.
 _CROSS_ORIGIN_HEADERS = frozenset({"accept", "accept-language", "cache-control"})
@@ -53,15 +64,42 @@ _ERRORS = {
     ErrorKind.INVALID_REDIRECT: (HTTPStatus.BAD_GATEWAY, "Invalid HTTP redirect"),
     ErrorKind.REDIRECT_LOOP: (HTTPStatus.BAD_GATEWAY, "HTTP redirect loop"),
     ErrorKind.DOWNGRADE: (HTTPStatus.BAD_GATEWAY, "HTTPS downgrade refused"),
-    ErrorKind.CROSS_ORIGIN_POST: (HTTPStatus.BAD_GATEWAY, "Cross-origin POST redirect requires browser transport"),
-    ErrorKind.DEADLINE: (HTTPStatus.REQUEST_TIMEOUT, "HTTP operation exceeded maxTimeout"),
-    ErrorKind.BODY_LIMIT: (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "HTTP response exceeds size limit"),
-    ErrorKind.UNSUPPORTED_CONTENT: (HTTPStatus.BAD_GATEWAY, "Unsupported binary response"),
-    ErrorKind.NETWORK: (HTTPStatus.BAD_GATEWAY, "HTTP transport could not reach the target"),
-    ErrorKind.BUSY: (HTTPStatus.SERVICE_UNAVAILABLE, "HTTP queue full; no request submitted"),
-    ErrorKind.UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "HTTP transport dependency unavailable"),
-    ErrorKind.UNSUPPORTED_REQUEST: (HTTPStatus.UNPROCESSABLE_ENTITY, "Operation requires browser transport"),
-    ErrorKind.INVALID_PROXY: (HTTPStatus.UNPROCESSABLE_ENTITY, "Invalid HTTP transport proxy"),
+    ErrorKind.CROSS_ORIGIN_POST: (
+        HTTPStatus.BAD_GATEWAY,
+        "Cross-origin POST redirect requires browser transport",
+    ),
+    ErrorKind.DEADLINE: (
+        HTTPStatus.REQUEST_TIMEOUT,
+        "HTTP operation exceeded maxTimeout",
+    ),
+    ErrorKind.BODY_LIMIT: (
+        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        "HTTP response exceeds size limit",
+    ),
+    ErrorKind.UNSUPPORTED_CONTENT: (
+        HTTPStatus.BAD_GATEWAY,
+        "Unsupported binary response",
+    ),
+    ErrorKind.NETWORK: (
+        HTTPStatus.BAD_GATEWAY,
+        "HTTP transport could not reach the target",
+    ),
+    ErrorKind.BUSY: (
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "HTTP queue full; no request submitted",
+    ),
+    ErrorKind.UNAVAILABLE: (
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        "HTTP transport dependency unavailable",
+    ),
+    ErrorKind.UNSUPPORTED_REQUEST: (
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        "Operation requires browser transport",
+    ),
+    ErrorKind.INVALID_PROXY: (
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        "Invalid HTTP transport proxy",
+    ),
 }
 
 
@@ -69,6 +107,7 @@ class HTTPPolicyError(Exception):
     """Stable redacted errors; exception strings never contain target URLs."""
 
     def __init__(self, kind: ErrorKind):
+        """Map the typed failure to a safe status and public message."""
         self.kind = kind
         self.status_code, message = _ERRORS[kind]
         super().__init__(message)
@@ -101,30 +140,48 @@ def _host(value: str) -> str:
             raise ValueError from None
         encoded = value.encode("idna").decode("ascii").lower()
         labels = encoded.removesuffix(".").split(".")
-        if len(encoded.removesuffix(".")) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        if len(encoded.removesuffix(".")) > MAX_DNS_NAME_LENGTH or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in labels
+        ):
             raise ValueError from None
         # Avoid ambiguous numeric hosts that curl/browser parsers can treat as IPs.
-        if all(label.isdecimal() or re.fullmatch(r"0x[0-9a-f]+", label) for label in labels):
+        if all(
+            label.isdecimal() or re.fullmatch(r"0x[0-9a-f]+", label) for label in labels
+        ):
             raise ValueError from None
         return encoded
 
 
 def parse_url(value: str) -> ParsedURL:
     """Canonicalize the actual HTTP request target; fragments are never sent."""
-    if not isinstance(value, str) or not value or re.search(r"[\x00-\x20\x7f\\]", value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or re.search(r"[\x00-\x20\x7f\\]", value)
+    ):
         raise HTTPPolicyError(ErrorKind.INVALID_URL)
     try:
         parsed = urlsplit(value)
         scheme = parsed.scheme.lower()
-        if scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
-            raise ValueError
-        authority = r"\[[^\]]+\](?::[0-9]{1,5})?" if parsed.netloc.startswith("[") else r"[^:]+(?::[0-9]{1,5})?"
+        if (
+            scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise ValueError  # noqa: TRY301 - redact invalid target details below
+        authority = (
+            r"\[[^\]]+\](?::[0-9]{1,5})?"
+            if parsed.netloc.startswith("[")
+            else r"[^:]+(?::[0-9]{1,5})?"
+        )
         if not re.fullmatch(authority, parsed.netloc):
-            raise ValueError
+            raise ValueError  # noqa: TRY301 - redact invalid target details below
         host = _host(parsed.hostname)
         supplied_port = parsed.port
         if supplied_port == 0:
-            raise ValueError
+            raise ValueError  # noqa: TRY301 - redact invalid target details below
         default_port = 443 if scheme == "https" else 80
         port = supplied_port if supplied_port is not None else default_port
         netloc = f"[{host}]" if ":" in host else host
@@ -135,7 +192,7 @@ def parse_url(value: str) -> ParsedURL:
         path = quote(parsed.path or "/", safe="/:@!$&'()*+,;=-._~%[]")
         query = quote(parsed.query, safe="/?:@!$&'()*+,;=-._~%[]")
         url = urlunsplit((scheme, netloc, path, query, ""))
-    except (ValueError, UnicodeError):
+    except ValueError, UnicodeError:
         raise HTTPPolicyError(ErrorKind.INVALID_URL) from None
     return ParsedURL(url, (scheme, host, port), path)
 
@@ -144,15 +201,18 @@ class Deadline:
     """One execution budget for the entire chain, not one timeout per hop."""
 
     def __init__(self, seconds: float, *, clock: Callable[[], float] = time.monotonic):
+        """Set a single monotonic deadline."""
         if not math.isfinite(seconds) or seconds <= 0:
             raise HTTPPolicyError(ErrorKind.DEADLINE)
         self._clock = clock
         self._end = clock() + seconds
 
     def remaining(self) -> float:
+        """Return the remaining seconds, clamped to zero."""
         return max(0.0, self._end - self._clock())
 
     def require(self) -> float:
+        """Return the remaining seconds or reject an exhausted operation."""
         seconds = self.remaining()
         if seconds <= 0:
             raise HTTPPolicyError(ErrorKind.DEADLINE)
@@ -170,12 +230,23 @@ class RequestHop:
 class RedirectChain:
     """Track one operation. Follow explicit redirects, never retry a response."""
 
-    def __init__(self, url: str, method: str, headers: Mapping[str, str], body: bytes | None, deadline: Deadline):
+    def __init__(
+        self,
+        url: str,
+        method: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        deadline: Deadline,
+    ):
+        """Start tracking the normalized original request."""
         if method not in {"GET", "POST"} or (method == "GET" and body is not None):
-            raise ValueError("Invalid HTTP method or body")
+            message = "Invalid HTTP method or body"
+            raise ValueError(message)
         self.deadline = deadline
         self.deadline.require()
-        self.current = RequestHop(parse_url(url), method, MappingProxyType(dict(headers)), body)
+        self.current = RequestHop(
+            parse_url(url), method, MappingProxyType(dict(headers)), body
+        )
         self._visited = {(method, self.current.target.url)}
 
     def observe_url(self, url: str) -> None:
@@ -189,7 +260,9 @@ class RedirectChain:
             if key in self._visited:
                 raise HTTPPolicyError(ErrorKind.REDIRECT_LOOP)
             self._visited.add(key)
-            self.current = RequestHop(target, current.method, current.headers, current.body)
+            self.current = RequestHop(
+                target, current.method, current.headers, current.body
+            )
 
     def advance(self, status: int, location: str | None) -> RequestHop | None:
         """Return the next hop only for an actual HTTP redirect response."""
@@ -197,12 +270,16 @@ class RedirectChain:
         if status not in REDIRECTS:
             return None
         # urljoin may silently trim malformed location text. Validate before it.
-        if not isinstance(location, str) or not location or re.search(r"[\x00-\x20\x7f\\]", location):
+        if (
+            not isinstance(location, str)
+            or not location
+            or re.search(r"[\x00-\x20\x7f\\]", location)
+        ):
             raise HTTPPolicyError(ErrorKind.INVALID_REDIRECT)
         current = self.current
         try:
             target = parse_url(urljoin(current.target.url, location))
-        except (ValueError, HTTPPolicyError):
+        except ValueError, HTTPPolicyError:
             raise HTTPPolicyError(ErrorKind.INVALID_REDIRECT) from None
         if current.target.origin[0] == "https" and target.origin[0] != "https":
             raise HTTPPolicyError(ErrorKind.DOWNGRADE)
@@ -210,14 +287,18 @@ class RedirectChain:
         headers = dict(current.headers)
         if method == "POST" and status in {301, 302, 303}:
             method, body = "GET", None
-            headers = {k: v for k, v in headers.items() if k.lower() not in _BODY_HEADERS}
+            headers = {
+                k: v for k, v in headers.items() if k.lower() not in _BODY_HEADERS
+            }
         if target.origin != current.target.origin:
             if method == "POST":
                 # Explicit same-origin 307/308 redirects preserve a POST body.
                 # Never forward a non-idempotent HTTP-mode body to another origin.
                 # The existing default browser mode retains its prior contract.
                 raise HTTPPolicyError(ErrorKind.CROSS_ORIGIN_POST)
-            headers = {k: v for k, v in headers.items() if k.lower() in _CROSS_ORIGIN_HEADERS}
+            headers = {
+                k: v for k, v in headers.items() if k.lower() in _CROSS_ORIGIN_HEADERS
+            }
         key = method, target.url
         if key in self._visited:
             raise HTTPPolicyError(ErrorKind.REDIRECT_LOOP)
@@ -232,12 +313,16 @@ def header(headers: Mapping[str, str], name: str, default: str = "") -> str:
 
 
 async def read_bounded(
-    chunks: AsyncIterable[bytes], deadline: Deadline, *, limit: int = MAX_RESPONSE_BYTES,
+    chunks: AsyncIterable[bytes],
+    deadline: Deadline,
+    *,
+    limit: int = MAX_RESPONSE_BYTES,
     content_length: str = "",
 ) -> bytes:
     """Read at most limit decoded bytes within the same operation deadline."""
     if limit < 0:
-        raise ValueError("Invalid response size limit")
+        message = "Invalid response size limit"
+        raise ValueError(message)
     # Compare digit count first to avoid int() resource costs on huge headers.
     if re.fullmatch(r"[0-9]+", content_length):
         digits = content_length.lstrip("0") or "0"
@@ -253,12 +338,15 @@ async def read_bounded(
                     raise HTTPPolicyError(ErrorKind.BODY_LIMIT)
                 data.extend(chunk)
     except TimeoutError:
-        raise HTTPPolicyError(ErrorKind.DEADLINE if timeout.expired() else ErrorKind.NETWORK) from None
+        raise HTTPPolicyError(
+            ErrorKind.DEADLINE if timeout.expired() else ErrorKind.NETWORK
+        ) from None
     deadline.require()
     return bytes(data)
 
 
 def content_mime(content_type: str) -> str:
+    """Normalize MIME type without parameters."""
     return content_type.split(";", 1)[0].strip().lower()
 
 
@@ -272,11 +360,33 @@ class _NoticeText(HTMLParser):
 
     _hidden_tags = frozenset({"head", "script", "style", "noscript", "template"})
 
-    _breaks = frozenset({
-        "address", "article", "aside", "br", "div", "footer", "header", "hr",
-        "h1", "h2", "h3", "h4", "h5", "h6", "li", "main", "nav", "p", "pre",
-        "section", "td", "th", "tr",
-    })
+    _breaks = frozenset(
+        {
+            "address",
+            "article",
+            "aside",
+            "br",
+            "div",
+            "footer",
+            "header",
+            "hr",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "li",
+            "main",
+            "nav",
+            "p",
+            "pre",
+            "section",
+            "td",
+            "th",
+            "tr",
+        }
+    )
 
     def _boundary(self, tag: str) -> None:
         if self.hidden:
@@ -302,6 +412,7 @@ class _NoticeText(HTMLParser):
 
 
 def browser_notice(html: str) -> bool:
+    """Identify only the exact existing browser notice text."""
     parser = _NoticeText()
     parser.feed(html)
     parser.close()
@@ -309,29 +420,38 @@ def browser_notice(html: str) -> bool:
     return text == "wait a moment, checking your browser"
 
 
-def response_disposition(status: int, headers: Mapping[str, str], *, body: bytes | None = None) -> Disposition:
-    """Only a positive browser-interstitial signal may propose browser fallback.
+def response_disposition(
+    status: int, headers: Mapping[str, str], *, body: bytes | None = None
+) -> Disposition:
+    """
+    Only a positive browser-interstitial signal may propose browser fallback.
 
     Use the same exact unresolved-browser notice recognizer as the browser
     content path. A generic 403,
     429, network error or unrelated background script is not a fallback signal.
     """
-    if status == 429:
+    if status == HTTPStatus.TOO_MANY_REQUESTS:
         return Disposition.RATE_LIMITED
     if status in {401, 407, 451}:
         return Disposition.DENIED
     media = content_mime(header(headers, "content-type", "text/html"))
-    if media == "text/html" and status in {200, 403, 503} and (
-        header(headers, "cf-mitigated").strip().casefold() == "challenge"
-        or (body is not None and browser_notice(format_response(body, headers)[1]))
+    if (
+        media == "text/html"
+        and status in {200, 403, 503}
+        and (
+            header(headers, "cf-mitigated").strip().casefold() == "challenge"
+            or (body is not None and browser_notice(format_response(body, headers)[1]))
+        )
     ):
         return Disposition.BROWSER_REQUIRED
-    if status == 403:
+    if status == HTTPStatus.FORBIDDEN:
         return Disposition.DENIED
     return Disposition.RESPONSE
 
 
-def format_response(body: bytes, headers: Mapping[str, str], *, cookies_only: bool = False) -> tuple[str, str]:
+def format_response(
+    body: bytes, headers: Mapping[str, str], *, cookies_only: bool = False
+) -> tuple[str, str]:
     """Build the existing solution contentType/response fields from bounded bytes."""
     if cookies_only:
         return "text/html", ""
@@ -345,7 +465,7 @@ def format_response(body: bytes, headers: Mapping[str, str], *, cookies_only: bo
         charset = msg.get_content_charset() or "utf-8"
         try:
             return content_type, body.decode(charset, errors="replace")
-        except (LookupError, UnicodeError):
+        except LookupError, UnicodeError:
             return content_type, body.decode("utf-8", errors="replace")
     if not body and mime not in {"application/epub+zip", "application/octet-stream"}:
         return content_type, ""
@@ -357,7 +477,7 @@ def _cookie_matches(cookie: Cookie, target: ParsedURL, now: float) -> bool:
         return False
     try:
         domain = _host(cookie.domain.lstrip("."))
-    except (ValueError, UnicodeError):
+    except ValueError, UnicodeError:
         return False
     host = target.origin[1]
     if host != domain:
@@ -371,11 +491,17 @@ def _cookie_matches(cookie: Cookie, target: ParsedURL, now: float) -> bool:
         else:
             return False
     path = cookie.path or "/"
-    return target.path == path or (target.path.startswith(path) and (path.endswith("/") or target.path[len(path):].startswith("/")))
+    return target.path == path or (
+        target.path.startswith(path)
+        and (path.endswith("/") or target.path[len(path) :].startswith("/"))
+    )
 
 
-def scoped_cookies(cookies: Iterable[Cookie], urls: Iterable[str], *, now: float | None = None) -> list[dict[str, object]]:
-    """Return only cookies applicable to the selected initial/final URLs.
+def scoped_cookies(
+    cookies: Iterable[Cookie], urls: Iterable[str], *, now: float | None = None
+) -> list[dict[str, object]]:
+    """
+    Return only cookies applicable to the selected initial/final URLs.
 
     This is response serialization, not the transport cookie jar's send policy;
     preserve host-only/domain, path, secure and expiry scope when sending too.
@@ -387,14 +513,32 @@ def scoped_cookies(cookies: Iterable[Cookie], urls: Iterable[str], *, now: float
         if not any(_cookie_matches(cookie, target, now) for target in targets):
             continue
         record = {
-            "name": cookie.name, "value": cookie.value, "domain": cookie.domain,
-            "path": cookie.path or "/", "expires": cookie.expires if cookie.expires is not None else -1,
-            "httpOnly": any(cookie.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly", "HTTPOnly"))
-                        or str(cookie.get_nonstandard_attr("http_only", False)).casefold() == "true",
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": cookie.domain,
+            "path": cookie.path or "/",
+            "expires": cookie.expires if cookie.expires is not None else -1,
+            "httpOnly": any(
+                cookie.has_nonstandard_attr(k)
+                for k in ("HttpOnly", "httponly", "HTTPOnly")
+            )
+            or str(cookie.get_nonstandard_attr("http_only", default=False)).casefold()
+            == "true",
             "secure": cookie.secure,
         }
-        same_site = next((cookie.get_nonstandard_attr(k) for k in ("SameSite", "samesite", "sameSite") if cookie.has_nonstandard_attr(k)), None)
-        if isinstance(same_site, str) and same_site.casefold() in {"strict", "lax", "none"}:
+        same_site = next(
+            (
+                cookie.get_nonstandard_attr(k)
+                for k in ("SameSite", "samesite", "sameSite")
+                if cookie.has_nonstandard_attr(k)
+            ),
+            None,
+        )
+        if isinstance(same_site, str) and same_site.casefold() in {
+            "strict",
+            "lax",
+            "none",
+        }:
             record["sameSite"] = same_site.capitalize()
         records.append(record)
     return records

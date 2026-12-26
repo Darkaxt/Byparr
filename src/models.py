@@ -87,9 +87,11 @@ class LinkRequest(BaseModel):
         if self.transport == "http" and (
             self.has_scripts or self.preflight_url or self.replay_post_on_challenge
         ):
-            raise ValueError("Selected operation requires browser transport")
+            message = "Selected operation requires browser transport"
+            raise ValueError(message)
         if self.transport != "browser" and self.max_timeout <= 0:
-            raise ValueError("Optional transports require positive maxTimeout")
+            message = "Optional transports require positive maxTimeout"
+            raise ValueError(message)
         return self
 
     @model_validator(mode="after")
