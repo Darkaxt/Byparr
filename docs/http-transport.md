@@ -57,7 +57,7 @@ a native client that has Firefox's TLS and HTTP/2 fingerprint.
 | `method` | `GET` (default), `HEAD` or `POST` |
 | `headers` | At most 64 and 16 KiB. The solver's own `User-Agent`, `Host`, `Content-Length`, `Connection`, `Accept-Encoding` and other connection headers win. `Cookie` is merged under the clearance |
 | `body` | Base64, POST only, at most 1 MiB decoded |
-| `maxTimeout` | 1000 to 180000 milliseconds for everything: queue, solve and the whole fetch |
+| `maxTimeout` | 1000 to 180000 milliseconds for the queue, the solve and reading the whole upstream body |
 
 Success is always HTTP 200 with the exact decoded bytes. The target's answer is
 in `X-Relay-Status`, `X-Relay-Url` (after redirects) and `X-Relay-Headers`,
@@ -78,9 +78,9 @@ midway is cut off, never ended as if it were complete.
   link-local, shared (100.64.0.0/10) or multicast, and connected to the checked
   address. The redirect rules below apply; across origins `Referer` is reduced
   to its origin and other caller headers are dropped.
-- Eight active fetches and 64 waiting, shown as `relay` in `/ready`. A stalled
-  reader is cut off when `maxTimeout` ends, or at the latest 120 seconds after its
-  response started.
+- Eight active fetches and 64 waiting, shown as `relay` in `/ready`. A
+  client that stops reading is not covered by `maxTimeout`: it is cut off 120
+  seconds after its response started.
 - Clearances are for at most 64 sites and disappear on restart. Nothing is
   written to disk; URLs, cookies and bodies are not logged. `X-Proxy-*` headers
   are refused, because a clearance belongs to the configured exit address.
