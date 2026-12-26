@@ -230,15 +230,19 @@ class Clearances:
 clearances = Clearances(browser_clearance)
 
 
+async def _lookup(host: str, port: int) -> list[str]:
+    records = await asyncio.get_running_loop().getaddrinfo(
+        host, port, type=socket.SOCK_STREAM
+    )
+    return [record[4][0] for record in records]
+
+
 async def public_addresses(host: str, port: int) -> list[str]:
     """Resolve once and refuse any name that has a non-public address."""
     try:
-        records = await asyncio.get_running_loop().getaddrinfo(
-            host, port, type=socket.SOCK_STREAM
-        )
+        addresses = list(dict.fromkeys(await _lookup(host, port)))
     except OSError:
         raise HTTPPolicyError(ErrorKind.NETWORK) from None
-    addresses = list(dict.fromkeys(record[4][0] for record in records))
     for address in addresses:
         ip = ip_address(address)
         if not ip.is_global or ip.is_multicast:

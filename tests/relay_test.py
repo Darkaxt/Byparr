@@ -1,6 +1,6 @@
 """Relay contract against a local site that challenges like Cloudflare does."""
 
-# ruff: noqa: N815, ARG001, C901, D102, D103, D107, ANN202, ANN002, ANN003, PLR2004, PT018 - standalone fixture/operator conventions.
+# ruff: noqa: PLR0912, N815, ARG001, C901, D102, D103, D107, ANN202, ANN002, ANN003, PLR2004, PT018 - standalone fixture/operator conventions.
 
 import asyncio
 import base64
@@ -286,13 +286,11 @@ def test_non_public_or_invalid_target(api, site, url):
 
 
 def test_redirect_to_private_and_mixed_dns(api, site, monkeypatch):
-    loop_type = asyncio.base_events.BaseEventLoop
-
-    async def resolve(self, host, port, **_):
+    async def resolve(host, _port):
         assert host == "private.test"
-        return [(0, 0, 0, "", (ip, port)) for ip in ("93.184.215.14", "10.1.2.3")]
+        return ["93.184.215.14", "10.1.2.3"]
 
-    monkeypatch.setattr(loop_type, "getaddrinfo", resolve)
+    monkeypatch.setattr(relay, "_lookup", resolve)
     result = call(api, site.base + "/private")
     assert result.status_code == 422 and "not public" in result.json()["detail"]
 
