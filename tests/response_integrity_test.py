@@ -10,8 +10,9 @@ from starlette.testclient import TestClient
 from main import app
 from src.endpoints import read_item
 from src.models import LinkRequest
-from src.utils import get_browser
+from src.utils import get_browser_factory
 from tests.main_test import fake_dep
+from tests.post_test import lease_for
 
 
 @pytest.mark.parametrize(
@@ -31,12 +32,12 @@ def test_browser_check_is_not_success_or_a_reason_to_replay(notice):
         "<html><head><title>Please wait</title></head><body><script>noise()</script>"
         f"{notice}</body></html>"
     )
-    app.dependency_overrides[get_browser] = lambda: dep
+    app.dependency_overrides[get_browser_factory] = lambda: lease_for(dep)
     try:
         with TestClient(app) as client:
             result = client.post("/v1", json={"url": dep.page.url})
     finally:
-        del app.dependency_overrides[get_browser]
+        del app.dependency_overrides[get_browser_factory]
     assert result.status_code == HTTPStatus.BAD_GATEWAY
     assert result.json() == {"detail": "Unresolved browser check"}
     dep.page.goto.assert_awaited_once()
@@ -78,11 +79,11 @@ def test_navigation_error_does_not_disclose_a_temporary_link(caplog):
     """Neither middleware nor browser diagnostics should echo a delivery URL."""
     dep = fake_dep()
     dep.page.goto.side_effect = PlaywrightError("download failed: PRIVATE_MARKER")
-    app.dependency_overrides[get_browser] = lambda: dep
+    app.dependency_overrides[get_browser_factory] = lambda: lease_for(dep)
     try:
         with TestClient(app) as client:
             result = client.post("/v1", json={"url": dep.page.url + "?grant=PRIVATE_MARKER"})
     finally:
-        del app.dependency_overrides[get_browser]
+        del app.dependency_overrides[get_browser_factory]
     assert result.status_code == HTTPStatus.BAD_GATEWAY
     assert "PRIVATE_MARKER" not in result.text + caplog.text

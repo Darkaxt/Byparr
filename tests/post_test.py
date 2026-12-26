@@ -1,5 +1,6 @@
 """Focused POST contracts; real browser coverage lives in browser_integration.py."""
 
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,7 +13,7 @@ from main import app
 from src.content import build_response_content
 from src.endpoints import read_item, setup_routes
 from src.models import LinkRequest
-from src.utils import BrowserDepClass, get_browser
+from src.utils import BrowserDepClass, get_browser_factory
 
 
 def dependency(status=200, content_type="text/html", body=b"done"):
@@ -32,6 +33,14 @@ def dependency(status=200, content_type="text/html", body=b"done"):
     context = AsyncMock()
     context.cookies.return_value = []
     return BrowserDepClass(page, context)
+
+
+def lease_for(dep):
+    """Factory matching the deferred /v1 browser lease dependency."""
+    @asynccontextmanager
+    async def lease():
+        yield dep
+    return lease
 
 
 def navigation(dep, url="https://example.test/post", *, main=True):
@@ -106,7 +115,7 @@ def test_invalid_command_is_api_validation_error():
         message = "Validation must happen before browser creation"
         raise AssertionError(message)
 
-    app.dependency_overrides[get_browser] = unexpected_browser
+    app.dependency_overrides[get_browser_factory] = unexpected_browser
     try:
         with TestClient(app) as client:
             result = client.post(

@@ -1,6 +1,7 @@
 """Focused contracts for optional scripting; live browser proof is separate."""
 
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,7 +14,7 @@ from starlette.testclient import TestClient
 from main import app
 from src.models import LinkRequest, ScriptResult
 from src.scripting import BrowserScript, CaptureOptions
-from src.utils import BrowserDepClass, TimeoutTimer, get_browser
+from src.utils import BrowserDepClass, TimeoutTimer, get_browser_factory
 from tests.post_test import dependency
 
 
@@ -54,7 +55,7 @@ def test_invalid_script_request_never_allocates_browser():
         message = "Invalid script request allocated a browser"
         raise AssertionError(message)
 
-    app.dependency_overrides[get_browser] = unexpected_browser
+    app.dependency_overrides[get_browser_factory] = unexpected_browser
     try:
         with TestClient(app) as client:
             response = client.post(
@@ -75,7 +76,7 @@ def test_script_null_remains_a_structured_json_value():
     async def fixture_browser() -> AsyncGenerator[BrowserDepClass]:
         yield dependency()
 
-    app.dependency_overrides[get_browser] = fixture_browser
+    app.dependency_overrides[get_browser_factory] = lambda: asynccontextmanager(fixture_browser)
     try:
         with (
             patch("src.endpoints.BrowserScript", return_value=session),

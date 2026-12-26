@@ -15,8 +15,8 @@ from starlette.testclient import TestClient
 from main import app
 from src.admission import BrowserAdmission
 from src.models import ScriptResult
-from src.utils import BrowserDepClass, get_browser
-from tests.post_test import dependency
+from src.utils import BrowserDepClass, get_browser, get_browser_factory
+from tests.post_test import dependency, lease_for
 
 
 @pytest.mark.asyncio
@@ -85,7 +85,7 @@ def test_request_identity_in_ordinary_and_scripted_responses(scripted):
     if scripted:
         payload["script"] = "() => null"
     request_id = str(uuid4())
-    app.dependency_overrides[get_browser] = dependency
+    app.dependency_overrides[get_browser_factory] = lambda: lease_for(dependency())
     session = MagicMock()
     session.install = AsyncMock()
     session.run = AsyncMock(return_value=ScriptResult(value=None))
@@ -393,7 +393,7 @@ async def test_cleanup_precedes_http_response():
         "server": ("example.test", 80),
         "client": ("127.0.0.1", 1234),
     }
-    app.dependency_overrides[get_browser] = fixture_browser
+    app.dependency_overrides[get_browser_factory] = lambda: contextlib.asynccontextmanager(fixture_browser)
     try:
         with patch("src.endpoints.challenge_present", AsyncMock(return_value=False)):
             await app(scope, receive, send)

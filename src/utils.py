@@ -1,6 +1,8 @@
 import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from functools import partial
 from typing import Annotated, NamedTuple, cast
 
 from fastapi import Header, Request
@@ -56,26 +58,39 @@ class BrowserDepClass(NamedTuple):
     context: BrowserContext
 
 
+# Keep the same proxy header contract for eager and deferred browser consumers.
+ProxyServer = Annotated[
+    str | None,
+    Header(
+        alias="X-Proxy-Server",
+        description="Override proxy server for this request in protocol://host:port format.",
+    ),
+]
+ProxyUsername = Annotated[str | None, Header(alias="X-Proxy-Username")]
+ProxyPassword = Annotated[str | None, Header(alias="X-Proxy-Password")]
+BrowserFactory = Callable[[], AbstractAsyncContextManager[BrowserDepClass]]
+
+
+async def get_browser_factory(
+    x_proxy_server: ProxyServer = None,
+    x_proxy_username: ProxyUsername = None,
+    x_proxy_password: ProxyPassword = None,
+    http_request: Request = None,
+) -> BrowserFactory:
+    """Prepare a request-owned lease without entering admission or launching a browser."""
+    return partial(
+        asynccontextmanager(get_browser),
+        x_proxy_server=x_proxy_server,
+        x_proxy_username=x_proxy_username,
+        x_proxy_password=x_proxy_password,
+        http_request=http_request,
+    )
+
+
 async def get_browser(
-    x_proxy_server: Annotated[
-        str | None,
-        Header(
-            alias="X-Proxy-Server",
-            description="Override proxy server for this request in protocol://host:port format.",
-        ),
-    ] = None,
-    x_proxy_username: Annotated[
-        str | None,
-        Header(
-            alias="X-Proxy-Username",
-        ),
-    ] = None,
-    x_proxy_password: Annotated[
-        str | None,
-        Header(
-            alias="X-Proxy-Password",
-        ),
-    ] = None,
+    x_proxy_server: ProxyServer = None,
+    x_proxy_username: ProxyUsername = None,
+    x_proxy_password: ProxyPassword = None,
     http_request: Request = None,
 ) -> AsyncGenerator[BrowserDepClass]:
     """Get InvisiblePlaywright browser instance."""

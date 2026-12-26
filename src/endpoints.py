@@ -33,9 +33,11 @@ from src.models import (
 from src.scripting import BrowserScript
 from src.utils import (
     BrowserDepClass,
+    BrowserFactory,
     TimeoutTimer,
     browser_admission,
     get_browser,
+    get_browser_factory,
     logger,
     remaining_ms,
 )
@@ -47,6 +49,7 @@ router = APIRouter()
 router.post("/v1/epub")(deliver)
 
 BrowserDep = Annotated[BrowserDepClass, Depends(get_browser, scope="function")]
+BrowserFactoryDep = Annotated[BrowserFactory, Depends(get_browser_factory)]
 
 
 @router.get("/ready")
@@ -89,11 +92,22 @@ async def health_check(sb: BrowserDep):
     return HealthcheckResponse(user_agent=health_check_request.solution.user_agent)
 
 
-@router.post("/v1")
-async def read_item(
-    request: LinkRequest, dep: BrowserDep, http_request: Request = None
+@router.post("/v1", name="read_item")
+async def dispatch_item(
+    request: LinkRequest, browser: BrowserFactoryDep, http_request: Request = None
 ) -> LinkResponse:
     """Handle POST requests."""
+    # The browser is currently the only transport. Acquire its existing lease
+    # here, not in FastAPI dependency setup; later transports can return before
+    # touching the browser FIFO. Cleanup still precedes response serialization.
+    async with browser() as dep:
+        return await read_item(request, dep, http_request)
+
+
+async def read_item(
+    request: LinkRequest, dep: BrowserDepClass, http_request: Request = None
+) -> LinkResponse:
+    """Execute a request in an acquired browser context."""
     request_id = (
         getattr(http_request.state, "byparr_request_id", None) if http_request else None
     )
