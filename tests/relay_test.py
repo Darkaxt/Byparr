@@ -13,12 +13,13 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx2
+import invisible_playwright.async_api as launcher
 import pytest
 import uvicorn
 from fastapi import HTTPException
 
 from main import app
-from src import middlewares, relay
+from src import engine, middlewares, relay
 from src.http_policy import Deadline, ErrorKind, HTTPPolicyError, parse_url
 
 IMAGE = bytes(range(256)) * 512
@@ -99,6 +100,21 @@ def site(monkeypatch):
                 try:
                     for _ in range(64):
                         self.wfile.write(b"x" * 65536)
+                except OSError:
+                    pass
+            elif path == "/cached":
+                self.send_response(304)
+                self.send_header("Content-Length", "128")
+                self.end_headers()
+            elif path == "/drip":
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    for _ in range(30):
+                        self.wfile.write(b"x" * 10)
+                        self.wfile.flush()
+                        time.sleep(0.1)
                 except OSError:
                     pass
             elif path == "/declared":
@@ -343,3 +359,50 @@ async def test_clearance_scope_and_bound(monkeypatch):
     monkeypatch.setattr(relay, "MAX_SITES", 1)
     await store.refresh(parse_url("https://b.test/"), Deadline(5))
     assert store.find("a.test") is None and store.find("b.test")
+
+
+def test_bodyless_answers_keep_their_status(api, site):
+    result = call(api, site.base + "/cached", headers={"If-None-Match": "x"})
+    assert (result.status_code, result.content) == (200, b"")
+    assert result.headers["x-relay-status"] == "304"
+    result = call(api, site.base + "/declared", method="HEAD")
+    assert (result.status_code, result.content) == (200, b"")
+
+
+def test_steady_slow_body_stops_at_the_deadline(api, site):
+    start = time.monotonic()
+    with pytest.raises(httpx2.RemoteProtocolError):
+        call(api, site.base + "/drip", maxTimeout=1000)
+    assert time.monotonic() - start < 2.5
+    wait_idle(api)
+
+
+def test_post_is_never_sent_three_times(api, site, monkeypatch):
+    """Another request renews the clearance while each answer is in flight."""
+    renewals = iter(relay.Clearance("127.0.0.1", str(n), AGENT) for n in range(20))
+    monkeypatch.setattr(relay.clearances, "find", lambda _host: next(renewals))
+    result = call(api, site.base + "/cf/form", method="POST", body="YQ==")
+    assert result.status_code == 408
+    assert len(site.seen) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status"), [(engine.TimeoutError, 408), (engine.Error, 502)]
+)
+async def test_real_engine_errors_are_redacted(monkeypatch, error, status):
+    async def broken():
+        raise error("https://secret.test/path")
+        yield
+
+    monkeypatch.setattr(relay, "get_browser", broken)
+    with pytest.raises(HTTPPolicyError) as caught:
+        await relay.browser_clearance("https://secret.test/path")
+    assert caught.value.status_code == status and "secret" not in str(caught.value)
+
+
+def test_engine_errors_come_from_the_launched_browser():
+    def package(kind):
+        return kind.__module__.split("._impl")[0].split(".async_api")[0]
+
+    assert package(engine.Error) == package(launcher.Browser)

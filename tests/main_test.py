@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx2
 import pytest
 from fastapi import HTTPException
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+from src.engine import Error as PlaywrightError
+from src.engine import TimeoutError as PlaywrightTimeoutError
 from starlette.testclient import TestClient
 
 from main import app

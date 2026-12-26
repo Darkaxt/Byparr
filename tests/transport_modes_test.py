@@ -14,10 +14,11 @@ from starlette.testclient import TestClient
 
 from main import app
 from src.admission import run_until_disconnect
+from src.endpoints import dispatch_item
 from src.http_policy import Disposition, ErrorKind, HTTPPolicyError
 from src.http_transport import HTTPAdmission, HTTPExecution
-from src.models import LinkResponse, Solution
-from src.utils import BrowserDepClass, get_browser_factory
+from src.models import LinkRequest, LinkResponse, Solution
+from src.utils import BrowserDepClass, browser_admission, get_browser_factory
 from tests.http_transport_test import local_server  # noqa: F401 - pytest fixture
 
 
@@ -319,3 +320,89 @@ def test_real_explicit_proxy_auth_not_bypassed(
     assert seen[0][1] == "http://proxy-fixture.invalid/document"
     assert seen[0][2]["Proxy-Authorization"] == "Basic Zml4dHVyZTpleGFtcGxl"
     assert browser_probe == []
+
+
+class _SlowManager:
+    """Installed-manager shape: close, then stop the driver, on one exit path."""
+
+    def __init__(self, *, start=0.0, close=0.0):
+        self.delays, self.events = (start, close), []
+
+    async def __aenter__(self):
+        self.events.append("start")
+        await asyncio.sleep(self.delays[0])
+        context = MagicMock(close=AsyncMock(), new_page=AsyncMock())
+        return MagicMock(new_context=AsyncMock(return_value=context))
+
+    async def __aexit__(self, *_):
+        self.events.append("close")
+        await asyncio.sleep(self.delays[1])
+        self.events.append("driver stopped")
+
+
+async def _interstitial(request, **_):
+    return HTTPExecution(
+        Disposition.BROWSER_REQUIRED,
+        LinkResponse(
+            message="Success",
+            solution=Solution(url=request.url, status=403),
+            start_timestamp=1,
+        ),
+    )
+
+
+async def _read(request, *_, **__):
+    return LinkResponse(
+        message="Success",
+        solution=Solution(url=request.url, status=200),
+        start_timestamp=1,
+    )
+
+
+def test_deadline_during_close_finishes_teardown_before_handoff():
+    slow, following = _SlowManager(close=1.6), _SlowManager()
+    managers = iter([slow, following])
+
+    def launch(**_):
+        if following is (manager := next(managers)):
+            assert slow.events[-1] == "driver stopped"
+        return manager
+
+    job = {"url": "https://example.test/", "maxTimeout": 1}
+    with (
+        patch("src.endpoints.execute_http", side_effect=_interstitial),
+        patch("src.endpoints.read_item", side_effect=_read),
+        patch("src.utils.InvisiblePlaywright", side_effect=launch),
+        TestClient(app) as client,
+    ):
+        assert client.post("/v1", json=job | {"transport": "auto"}).status_code == 408
+        assert slow.events == ["start", "close", "driver stopped"]
+        assert not client.get("/ready").json()["browser"]["active"]
+        assert client.post("/v1", json=job).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_browser_startup_releases_the_slot():
+    manager, gone, read = _SlowManager(start=30), asyncio.Event(), AsyncMock()
+
+    async def receive():
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    request = Request({"type": "http", "headers": [], "state": {}}, receive=receive)
+    factory = await get_browser_factory(http_request=request)
+    with (
+        patch("src.endpoints.execute_http", side_effect=_interstitial),
+        patch("src.endpoints.read_item", read),
+        patch("src.utils.InvisiblePlaywright", return_value=manager),
+    ):
+        job = LinkRequest(url="https://example.test/", transport="auto")
+        task = asyncio.create_task(dispatch_item(job, factory, request))
+        while not manager.events:
+            await asyncio.sleep(0.01)
+        gone.set()
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(task, 2)
+    assert error.value.status_code == 499
+    assert not browser_admission.status()["active"]
+    read.assert_not_called()

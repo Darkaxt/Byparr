@@ -10,10 +10,10 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
-from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Request, Response, Route
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from src.engine import Error as PlaywrightError
 from src.models import MAX_SCRIPT_BYTES, LinkRequest, ScriptResult
 from src.utils import BrowserDepClass, TimeoutTimer, remaining_ms
 

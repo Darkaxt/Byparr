@@ -57,7 +57,7 @@ a native client that has Firefox's TLS and HTTP/2 fingerprint.
 | `method` | `GET` (default), `HEAD` or `POST` |
 | `headers` | At most 64 and 16 KiB. The solver's own `User-Agent`, `Host`, `Content-Length`, `Connection`, `Accept-Encoding` and other connection headers win. `Cookie` is merged under the clearance |
 | `body` | Base64, POST only, at most 1 MiB decoded |
-| `maxTimeout` | 1000 to 180000 milliseconds until the response starts, including queue and solve |
+| `maxTimeout` | 1000 to 180000 milliseconds for everything: queue, solve and the whole fetch |
 
 Success is always HTTP 200 with the exact decoded bytes. The target's answer is
 in `X-Relay-Status`, `X-Relay-Url` (after redirects) and `X-Relay-Headers`,
@@ -71,14 +71,16 @@ midway is cut off, never ended as if it were complete.
 - One browser solve per site, shared by simultaneous requests, only when the
   target answers `cf-mitigated: challenge`. It uses the ordinary browser FIFO
   and stops when nobody waits for it. Other relay requests never use the browser.
-- A challenged request was not processed, so only that hop is sent again. A form
+- A challenged request was not processed, so only that hop is sent again, a POST
+  at most once. A form
   that already redirected is not resubmitted.
 - Every hop is resolved once, refused if any address is private, loopback,
   link-local, shared (100.64.0.0/10) or multicast, and connected to the checked
   address. The redirect rules below apply; across origins `Referer` is reduced
   to its origin and other caller headers are dropped.
 - Eight active fetches and 64 waiting, shown as `relay` in `/ready`. A stalled
-  reader is cut off 120 seconds after its response started.
+  reader is cut off when `maxTimeout` ends, or at the latest 120 seconds after its
+  response started.
 - Clearances are for at most 64 sites and disappear on restart. Nothing is
   written to disk; URLs, cookies and bodies are not logged. `X-Proxy-*` headers
   are refused, because a clearance belongs to the configured exit address.
@@ -132,7 +134,8 @@ GeoIP fixture is the committed synthetic test database; run the reviewed
 runtime GeoIP patch against the disposable environment first.
 
 The following results were obtained on Python 3.14.11, FastAPI 0.142.1,
-curl-cffi 0.17.1, with all selected tests passing (126 tests, 19 subtests,
+curl-cffi 0.17.1, with all selected tests passing (126 tests, 19 subtests
+before the relay,
 13 external cases deselected). The four amd64 overlay wheels were verified
 against the lock; arm64 wheel selection was checked against the lock.
 
@@ -147,41 +150,25 @@ uv run python tools/benchmark_transports.py --mode http
 uv run python tools/benchmark_transports.py --mode auto
 ```
 
-A single run, first request plus three sequential warm requests and four
-simultaneous requests per mode:
+A single run on 2026-12-27 in the custom image (`--network=none`, one CPU, 2 GiB,
+low CPU priority on a busy four-core host): first request, three sequential warm
+requests and four simultaneous ones per mode.
 
-| Mode | First request | Warm median | Four concurrent, wall time | Peak sampled process-tree RSS | Browser launches |
+| Mode | First request | Warm median | Four concurrent, wall time | Added process-tree RSS | Browser launches |
 |---|---:|---:|---:|---:|---:|
-| http | 66.1 ms | 4.5 ms | 13.8 ms | 102.9 MiB | 0 / 8 |
-| auto | 54.7 ms | 4.7 ms | 15.4 ms | 103.0 MiB | 0 / 8 |
-| browser | Pending | Pending | Pending | Pending | Pending |
+| browser | 5094.5 ms | 4944.6 ms | 20504.3 ms | 1110-1157 MiB | 8 / 8 |
+| http | 96.0 ms | 4.3 ms | 10.5 ms | 5.8 MiB | 0 / 8 |
+| auto | 106.0 ms | 2.8 ms | 10.4 ms | 5.6 MiB | 0 / 8 |
 
-Each process had an approximately 96.8 MiB baseline RSS; peak incremental
-RSS was about 6.1–6.2 MiB. RSS is a sampled sum of resident pages across the
-process tree, not unique or proportional memory, and can double-count shared
-pages. The timings are deliberately small-sample local observations, not
-production limits or a comparison to Firefox: no completed browser baseline
-was available.
+RSS is a sampled sum of resident pages across the process tree and can count
+shared pages twice. These are small-sample observations of a trivial local JSON
+response, not limits or a promise for real sites. The browser serializes
+requests by design, hence its concurrent figure.
 
-### Remaining installed-browser and consumer qualification
+## Installed-browser qualification
 
-The pinned engine (invisible-playwright 0.7.3, invisible-core 20.16.0,
-bundled Firefox 151.0) downloaded and the three reviewed runtime patches
-applied locally. However, the environment blocked external public-IP/location
-service requests attempted during browser startup, and Xvfb/Docker were absent.
-Even the native-headless, fixed-timezone attempt could not complete within
-the permitted egress boundary. No successful real-browser test or relative
-browser resource saving is claimed.
-
-Use a separately prepared disposable environment with Python 3.14, the locked
-test dependencies, the reviewed engine and runtime patches, and **only a
-loopback interface** (e.g. Docker with `--network=none`). The fixture runner
-refuses to launch if another interface is present and additionally guards the
-known Python public-IP discovery path. A fixed UTC timezone and en-US locale
-are fixture-only choices; do not alter the production configuration.
-
-Inside that environment, set BINARY to the installed, patched Firefox path.
-Run:
+Run in the built custom image with the repository's `tools` and `tests` mounted
+read-only and `--network=none`; the runner refuses any other active interface:
 
 ```bash
 python tools/offline_browser.py --binary "$BINARY" transport_modes_integration
@@ -193,10 +180,11 @@ python tools/offline_browser.py --binary "$BINARY" javascript_interstitial_integ
 python tools/benchmark_transports.py --mode browser --binary "$BINARY"
 ```
 
-Use `--true-headless` on these commands only if the disposable test environment
-lacks Xvfb, and record that deviation from the production runtime. Also verify
-the actual custom image build, the existing independent Prowlarr consumer,
-and deployed-service queue/disconnect integration against loopback fixtures.
-The API regression suite verifies the legacy request/response contract, but
-is not a live Prowlarr integration test. Production promotion is separate
-and was not attempted.
+`BINARY` is the bundled, patched Firefox. All six passed on 2026-12-27 (58 real
+browser launches). The fixtures are independent and may run in parallel
+containers; run the benchmark alone.
+
+The relay was also checked live from the server's own address. After one solve
+(about 22 to 26 s), pages and images from challenged sites took well under a
+second each, and 30 images of one chapter took 0.7 s together. Sites change:
+this is evidence for that day, not a guarantee.

@@ -8,9 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
-from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Frame, Response, Route
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from starlette.responses import JSONResponse
 
 from src.admission import run_until_disconnect, wait_for_disconnect
@@ -23,6 +21,8 @@ from src.challenge import (
 )
 from src.consts import VERSION
 from src.content import build_response_content
+from src.engine import Error as PlaywrightError
+from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.epub import deliver
 from src.http_policy import Deadline, Disposition, HTTPPolicyError
 from src.http_transport import execute_http, http_admission
@@ -145,14 +145,14 @@ async def dispatch_item(
         # selected proxy, but never transplant HTTP cookies into Firefox.
         # The HTTP queue, redirects and subsequent browser acquisition share
         # this one deadline; legacy browser-only queue timing is unchanged.
-        async with asyncio.timeout(deadline.require()):
+        async def fallback() -> LinkResponse:
             async with browser() as dep:
-                response = await run_until_disconnect(
-                    read_item(request, dep, http_request, timer=deadline),
-                    http_request,
-                )
-                response.start_timestamp = result.response.start_timestamp
-                return response
+                return await read_item(request, dep, http_request, timer=deadline)
+
+        async with asyncio.timeout(deadline.require()):
+            response = await run_until_disconnect(fallback(), http_request)
+            response.start_timestamp = result.response.start_timestamp
+            return response
     except HTTPPolicyError as error:
         raise HTTPException(error.status_code, str(error)) from None
     except TimeoutError:

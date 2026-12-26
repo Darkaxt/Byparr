@@ -10,7 +10,7 @@ from invisible_playwright.async_api import InvisiblePlaywright
 from playwright.async_api import Browser, BrowserContext, Page
 from pydantic import BaseModel, Field
 
-from src.admission import BrowserAdmission
+from src.admission import BrowserAdmission, uninterrupted_exit
 from src.consts import (
     BROWSER_LOCALE,
     BROWSER_QUEUE_LIMIT,
@@ -100,17 +100,20 @@ async def get_browser(
 
     async with (
         browser_admission.transaction(http_request),
-        InvisiblePlaywright(
-            headless=True,
-            proxy=proxy_config,
-            humanize=True,
-            locale=BROWSER_LOCALE or "auto",
-            extra_prefs={
-                "devtools.jsonview.enabled": False,
-                "browser.tabs.remote.useCrossOriginOpenerPolicy": False,
-                "browser.tabs.remote.useCrossOriginEmbedderPolicy": False,
-                "dom.security.https_first": False,
-            },
+        # A deadline during close must not skip the driver and process cleanup.
+        uninterrupted_exit(
+            InvisiblePlaywright(
+                headless=True,
+                proxy=proxy_config,
+                humanize=True,
+                locale=BROWSER_LOCALE or "auto",
+                extra_prefs={
+                    "devtools.jsonview.enabled": False,
+                    "browser.tabs.remote.useCrossOriginOpenerPolicy": False,
+                    "browser.tabs.remote.useCrossOriginEmbedderPolicy": False,
+                    "dom.security.https_first": False,
+                },
+            )
         ) as browser_raw,
     ):
         # InvisiblePlaywright yields a Browser instance

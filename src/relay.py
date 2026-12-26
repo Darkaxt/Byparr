@@ -22,13 +22,13 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import urljoin
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.responses import StreamingResponse
 
 from src.admission import run_until_disconnect
 from src.challenge import solve_challenge
+from src.engine import Error as PlaywrightError
+from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.http_policy import (
     Deadline,
     ErrorKind,
@@ -57,6 +57,8 @@ MAX_SITES = 64
 MAX_BODY = 1024 * 1024
 MAX_RESPONSE = 64 * 1024 * 1024
 MAX_COOKIE_PAIRS = 128
+MAX_REPEATS = 2
+_NO_BODY = frozenset({204, 205, 304})
 # Owned by the solver identity or by this hop's connection.
 _IGNORED = frozenset(
     {
@@ -287,6 +289,16 @@ class Exchange:
     upstream: Response
     url: str
     headers: list[tuple[str, str]]
+    length: int | None  # of the body that will really arrive, if declared
+    deadline: Deadline
+
+
+def _body_length(method: str, upstream: Response) -> int | None:
+    """Read the declared body size; HEAD and 304 describe a body never sent."""
+    if method == HTTPMethod.HEAD or upstream.status_code in _NO_BODY:
+        return 0
+    length = header(upstream.headers, "content-length")
+    return int(length[:20]) if length.isdecimal() else None
 
 
 def _is_clearance(value: str) -> bool:
@@ -305,7 +317,7 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
     from curl_cffi import CurlOpt  # noqa: PLC0415 - optional engine
 
     earlier: list[tuple[str, str]] = []  # (host, Set-Cookie) from redirects
-    solved = False
+    solved, repeats = False, 0
     while True:
         hop = chain.current
         _, host, port = hop.target.origin
@@ -349,21 +361,28 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
                 ]
                 location = header(upstream.headers, "location") or None
                 if chain.advance(upstream.status_code, location) is None:
-                    length = header(upstream.headers, "content-length")
-                    if length.isdecimal() and int(length[:20]) > MAX_RESPONSE:
+                    length = _body_length(hop.method, upstream)
+                    if length is not None and length > MAX_RESPONSE:
                         raise HTTPPolicyError(ErrorKind.BODY_LIMIT)
                     stack.push_async_exit(attempt.pop_all())
                     # A redirect's cookies belong to the caller's own jar too.
                     kept = [("set-cookie", v) for h, v in earlier if h == host]
-                    return Exchange(upstream, hop.target.url, kept + received)
+                    return Exchange(
+                        upstream, hop.target.url, kept + received, length, deadline
+                    )
                 earlier += [
                     (host, value)
                     for name, value in received
                     if name.lower() == "set-cookie"
                 ]
+                repeats = 0
                 continue
         # The site did not process a challenged request, so this hop alone is
         # sent again. Another request may have renewed the clearance meanwhile.
+        # Count the sends themselves: a POST gets exactly one repeat.
+        repeats += 1
+        if repeats > (1 if hop.method == "POST" else MAX_REPEATS):
+            raise HTTPPolicyError(ErrorKind.CHALLENGE)
         if clearances.find(host) is clearance:
             if solved:
                 raise HTTPPolicyError(ErrorKind.CHALLENGE)
@@ -390,20 +409,15 @@ async def _lifetime() -> AsyncIterator[AsyncExitStack]:
         yield stack
 
 
-async def _body(upstream: Response) -> AsyncIterator[bytes]:
+async def _body(result: Exchange) -> AsyncIterator[bytes]:
+    """Pass the body on; raising fails the connection, so a part never looks whole."""
+    chunks = result.upstream.aiter_content()
     size = 0
-    try:
-        async for chunk in upstream.aiter_content():
-            size += len(chunk)
-            if size > MAX_RESPONSE:
-                break
-            yield chunk
-        else:
-            return
-    except OSError, ValueError:
-        raise HTTPPolicyError(ErrorKind.NETWORK) from None
-    # Fail the connection: a partial body must never look complete.
-    raise HTTPPolicyError(ErrorKind.BODY_LIMIT)
+    while (chunk := await _bounded(anext(chunks, None), result.deadline)) is not None:
+        size += len(chunk)
+        if size > MAX_RESPONSE:
+            raise HTTPPolicyError(ErrorKind.BODY_LIMIT)
+        yield chunk
 
 
 def _compressible(mime: str) -> bool:
@@ -434,16 +448,11 @@ async def relay(
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
     }
-    length = header(upstream.headers, "content-length")
-    if (
-        job.method != HTTPMethod.HEAD
-        and length.isdecimal()
-        and not header(upstream.headers, "content-encoding")
-    ):
-        headers["Content-Length"] = length
+    if result.length is not None and not header(upstream.headers, "content-encoding"):
+        headers["Content-Length"] = str(result.length)
     if not _compressible(content_mime(header(upstream.headers, "content-type"))):
         headers["Content-Encoding"] = "identity"
     # The target's own type is in X-Relay-Headers; its pages must not run here.
     return StreamingResponse(
-        _body(upstream), media_type="application/octet-stream", headers=headers
+        _body(result), media_type="application/octet-stream", headers=headers
     )

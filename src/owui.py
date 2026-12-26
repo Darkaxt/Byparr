@@ -8,10 +8,10 @@ from typing import Annotated
 import trafilatura
 from fastapi import APIRouter, Depends, Header, HTTPException
 from playwright.async_api import Page
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from pydantic import BaseModel
 
 from src.consts import OWUI_API_KEY
+from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.utils import BrowserDepClass, get_browser, logger
 
 router = APIRouter(tags=["Open WebUI"])

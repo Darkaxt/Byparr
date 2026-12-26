@@ -2,9 +2,10 @@
 
 import asyncio
 import contextlib
+import sys
 from collections import deque
 from collections.abc import Coroutine
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -22,6 +23,8 @@ async def run_until_disconnect[T](
     """Cancel HTTP work or active fallback if the ASGI client disconnects."""
     if http_request is None:
         return await operation
+    # Two receivers would race for one event: admission must not watch as well.
+    http_request.state.byparr_watched = True
     task = asyncio.create_task(operation)
     disconnect = asyncio.create_task(wait_for_disconnect(http_request))
     try:
@@ -38,6 +41,27 @@ async def run_until_disconnect[T](
                 pending.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await pending
+
+
+@asynccontextmanager
+async def uninterrupted_exit[T](manager: AbstractAsyncContextManager[T]):
+    """Finish a cancelled exit before passing the cancellation on."""
+    value = await manager.__aenter__()
+    try:
+        yield value
+    finally:
+        teardown = asyncio.ensure_future(manager.__aexit__(*sys.exc_info()))
+        cancelled = None
+        while not teardown.done():
+            try:
+                await asyncio.shield(teardown)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except Exception:  # noqa: S110 - raised from the finished task below
+                pass
+        teardown.result()
+        if cancelled is not None:
+            raise cancelled
 
 
 class BrowserAdmission:
@@ -113,7 +137,8 @@ class BrowserAdmission:
         ticket = self.enter(request_id)
         disconnect = None
         try:
-            if not ticket.done() and request is not None:
+            watched = request is None or getattr(request.state, "byparr_watched", False)
+            if not ticket.done() and not watched:
                 disconnect = asyncio.create_task(wait_for_disconnect(request))
                 done, _ = await asyncio.wait(
                     (ticket, disconnect), return_when=asyncio.FIRST_COMPLETED

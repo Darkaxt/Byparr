@@ -20,7 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx2
+try:
+    import httpx2
+except ImportError:  # the runtime image carries only httpx
+    import httpx as httpx2
 from offline_browser import offline_browser
 
 from main import app

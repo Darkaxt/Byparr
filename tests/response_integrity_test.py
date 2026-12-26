@@ -4,7 +4,7 @@ from http import HTTPStatus
 
 import pytest
 from fastapi import HTTPException
-from playwright.async_api import Error as PlaywrightError
+from src.engine import Error as PlaywrightError
 from starlette.testclient import TestClient
 
 from main import app

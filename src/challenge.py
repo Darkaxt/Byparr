@@ -3,10 +3,10 @@ import time
 from asyncio import sleep
 from contextlib import suppress
 
-from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import FloatRect, Page
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from src.engine import Error as PlaywrightError
+from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.utils import TimeoutTimer, logger, remaining_ms
 
 # Background scripts also occur on successfully loaded Cloudflare-protected pages.

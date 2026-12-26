@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
-from playwright.async_api import Error as PlaywrightError
+from src.engine import Error as PlaywrightError
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
