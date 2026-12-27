@@ -7,8 +7,10 @@ controlled by a server event rather than a timer or sleep.
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
@@ -22,6 +24,7 @@ from src import endpoints
 client = TestClient(app)
 
 records = []
+pdf_reads = []
 challenge_seen = threading.Event()
 challenge_clear = threading.Event()
 
@@ -51,6 +54,18 @@ class Fixture(BaseHTTPRequestHandler):
                 content_type="text/plain",
                 headers={"Set-Cookie": "clearance=yes; Path=/"},
             )
+            return
+        if self.path == "/spin":
+            page = "addEventListener('load',()=>setTimeout(()=>{while(true);},50))"
+            self.reply(f"<script>{page}</script>", content_type="text/html")
+            return
+        if self.path.startswith("/pdf/"):
+            # The browser reads the file first; the second read may be refused.
+            pdf_reads.append(self.path)
+            if self.path == "/pdf/refused" and pdf_reads.count(self.path) > 1:
+                self.reply("<p>Access denied</p>", 403, "text/html")
+            else:
+                self.reply("%PDF-1.4 fixture", content_type="application/pdf")
             return
         if self.path == "/preflight":
             self.reply(
@@ -215,6 +230,24 @@ def main():
             and json.loads(result["solution"]["response"])["method"] == "GET"
         ), result
         print("PASS browser GET regression", flush=True)
+        for name, expected in [("good", 200), ("refused", 502)]:
+            status, result = case(f"/pdf/{name}", cmd="request.get")
+            assert status == expected, result
+            assert pdf_reads.count(f"/pdf/{name}") > 1, pdf_reads
+            print(f"PASS second PDF read {name}", flush=True)
+
+        with patch.object(endpoints, "FINISH_SECONDS", 2):
+            started = time.monotonic()
+            status, result = case("/spin", cmd="request.get", maxTimeout=5000)
+        assert status == 408 and time.monotonic() - started < 25, result
+        assert client.get("/ready").json()["browser"]["active"] is False
+        print("PASS endless page script gives the browser back", flush=True)
+
+        urls = ["file:///etc/passwd", "http://127.0.0.1:18080/preflight"]
+        loaded = client.post("/load", json={"urls": urls}).json()
+        assert [r["page_content"] for r in loaded] == ["", "preflight"], loaded
+        print("PASS batch opens web addresses only", flush=True)
+
         for replay in [False, True]:
             before = len(
                 [

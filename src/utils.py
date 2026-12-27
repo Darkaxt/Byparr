@@ -1,7 +1,13 @@
+import asyncio
 import logging
+import os
 import time
 from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    contextmanager,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
@@ -46,6 +52,27 @@ class TimeoutTimer(BaseModel):
 
 
 MIN_WAIT_MS = 1.0
+CLOSE_SECONDS = 60
+
+
+@contextmanager
+def limited_close():
+    """
+    End the service if the browser does not close; Docker starts it again.
+
+    Freeing the slot instead would let a second browser start beside the stuck
+    one. Only a restart is sure to end every process it left behind.
+    """
+
+    def give_up() -> None:
+        logger.critical("The browser did not close; restarting the service")
+        os._exit(1)
+
+    timer = asyncio.get_running_loop().call_later(CLOSE_SECONDS, give_up)
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def remaining_ms(timer: TimeoutTimer) -> float:
@@ -128,7 +155,8 @@ async def get_browser(
                     "browser.tabs.remote.useCrossOriginEmbedderPolicy": False,
                     "dom.security.https_first": False,
                 },
-            )
+            ),
+            limited_close,
         ) as browser_raw:
             # InvisiblePlaywright yields a Browser instance
             browser = cast("Browser", browser_raw)
@@ -141,4 +169,5 @@ async def get_browser(
                 page = await context.new_page()
                 yield BrowserDepClass(page, context)
             finally:
-                await context.close()
+                with limited_close():
+                    await context.close()

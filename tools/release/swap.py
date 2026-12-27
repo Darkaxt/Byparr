@@ -84,7 +84,12 @@ def replace(text):
 
 
 def start(image):
-    docker("compose", "-f", str(ACTIVE), "up", "-d", "--pull", "never")
+    # A request can still arrive after the idle check. The stopping service takes
+    # no new ones and finishes those it has, for up to two minutes.
+    docker(
+        *("compose", "-f", str(ACTIVE), "up", "-d", "--pull", "never"),
+        *("--timeout", "120"),
+    )
     for _ in range(60):
         state = inspect()
         health = state["State"].get("Health", {}).get("Status")

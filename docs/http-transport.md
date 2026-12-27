@@ -39,6 +39,17 @@ mode is a generic CAPTCHA solver. The existing per-request proxy headers
 (`X-Proxy-Server`, `X-Proxy-Username`, `X-Proxy-Password`) override the complete
 configured proxy identity. HTTP does not inherit ambient proxy variables.
 
+## Limits of every request
+
+- A request body over 8 MiB is refused with 413 while it arrives.
+- A 422 names the field and the problem, never the value.
+- A browser request without scripts ends 30 seconds after `maxTimeout` at the
+  latest (408), also when the page's own script never yields. Queue time is extra.
+- A PDF shown by the browser is fetched again for its bytes. Another status than
+  the page had, no PDF signature or more than 64 MiB is a 502.
+- If the browser does not close within a minute, the service ends itself and
+  relies on the container's restart policy; two browsers never run side by side.
+
 ## Relay: pages and images through a solved clearance
 
 `POST /v1/relay` lets a client on another network read a challenged site,

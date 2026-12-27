@@ -4,8 +4,12 @@ import asyncio
 import contextlib
 import sys
 from collections import deque
-from collections.abc import Coroutine
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import Callable, Coroutine
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+)
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -44,21 +48,25 @@ async def run_until_disconnect[T](
 
 
 @asynccontextmanager
-async def uninterrupted_exit[T](manager: AbstractAsyncContextManager[T]):
-    """Finish a cancelled exit before passing the cancellation on."""
+async def uninterrupted_exit[T](
+    manager: AbstractAsyncContextManager[T],
+    limit: Callable[[], AbstractContextManager[None]] = contextlib.nullcontext,
+):
+    """Finish a cancelled exit, under its limit, before passing the cancellation on."""
     value = await manager.__aenter__()
     try:
         yield value
     finally:
         teardown = asyncio.ensure_future(manager.__aexit__(*sys.exc_info()))
         cancelled = None
-        while not teardown.done():
-            try:
-                await asyncio.shield(teardown)
-            except asyncio.CancelledError as error:
-                cancelled = error
-            except Exception:  # noqa: S110 - raised from the finished task below
-                pass
+        with limit():
+            while not teardown.done():
+                try:
+                    await asyncio.shield(teardown)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+                except Exception:  # noqa: S110 - raised from the finished task below
+                    pass
         teardown.result()
         if cancelled is not None:
             raise cancelled

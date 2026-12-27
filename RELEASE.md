@@ -13,7 +13,7 @@ One release moves a committed version from `custom-post` to the running service.
    server, `sh tools/release/qualify.sh`. Add `all` when browser, challenge or
    scripting code changed. It must end with `QUALIFIED`.
 4. **Swap.** `python3 tools/release/swap.py` there. It takes only the qualified
-   image, waits until the service is idle, keeps the old Compose file as the
+   image, waits until the service is idle, lets late requests finish, keeps the old Compose file as the
    rollback and goes back by itself when the new version is not healthy or the
    swap is interrupted. Exit 2 means going back failed too.
 5. **Check production.** `python3 tools/release/live.py` on the server, then

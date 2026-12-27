@@ -2,25 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from hmac import compare_digest
 from typing import Annotated
 
 import trafilatura
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from playwright.async_api import Page
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from src.admission import run_until_disconnect
 from src.consts import OWUI_API_KEY
 from src.engine import TimeoutError as PlaywrightTimeoutError
-from src.utils import BrowserDepClass, get_browser, logger
+from src.errors import describe
+from src.utils import BrowserFactory, get_browser_factory, logger
 
 router = APIRouter(tags=["Open WebUI"])
 
-BrowserDep = Annotated[BrowserDepClass, Depends(get_browser, scope="function")]
+# Open WebUI sends at most 20 addresses at a time.
+MAX_URLS = 50
+BATCH_SECONDS = 300
 
 
 class LoadRequest(BaseModel):
-    urls: list[str]
+    urls: list[str] = Field(max_length=MAX_URLS)
 
 
 class LoadResult(BaseModel):
@@ -40,37 +46,61 @@ def require_auth(authorization: Annotated[str | None, Header()] = None) -> None:
 
 async def _extract_content(page: Page) -> str:
     """Return the page's main article text, falling back to visible text."""
-    article = trafilatura.extract(await page.content())
+    # Parsing a large page would block every other request.
+    article = await asyncio.to_thread(trafilatura.extract, await page.content())
     if article:
         return article
     result = await page.locator("body").inner_text()
     return "\n".join(line.strip() for line in result.splitlines() if line.strip())
 
 
+async def _load(url: str, page: Page) -> str:
+    """Return one page's text."""
+    if not url.lower().startswith(("http://", "https://")):
+        # The browser would also open the server's own files.
+        message = "Only web addresses can be loaded"
+        raise ValueError(message)
+    await page.goto(url, timeout=60_000)
+    await page.wait_for_load_state("domcontentloaded", timeout=30_000)
+    with contextlib.suppress(PlaywrightTimeoutError):
+        await page.wait_for_load_state("networkidle", timeout=15_000)
+    return await _extract_content(page)
+
+
+async def load_urls(urls: list[str], page: Page) -> list[LoadResult]:
+    """Load one page after another; what fails or comes too late stays empty."""
+    texts = [""] * len(urls)
+    try:
+        async with asyncio.timeout(BATCH_SECONDS):
+            for index, url in enumerate(urls):
+                try:
+                    texts[index] = await _load(url, page)
+                except Exception as error:
+                    logger.warning("Failed to load a page: %s", describe(error))
+    except TimeoutError:
+        logger.warning("Batch stopped after %d seconds", BATCH_SECONDS)
+    return [
+        LoadResult(page_content=text, metadata={"source": url})
+        for text, url in zip(texts, urls, strict=True)
+    ]
+
+
 @router.post("/load", response_model=list[LoadResult])
-async def load_urls(
+async def load(
     request: LoadRequest,
     _auth: Annotated[None, Depends(require_auth)],
-    dep: BrowserDep,
+    browser: Annotated[BrowserFactory, Depends(get_browser_factory)],
+    http_request: Request,
 ) -> list[LoadResult]:
     """
     Fetch URLs through the anti-bot browser and return their text content.
 
-    Each URL is fetched sequentially; a failing URL yields empty
-    page_content so Open WebUI's RAG pipeline degrades gracefully.
+    A failing URL yields empty page_content so Open WebUI's RAG pipeline
+    degrades gracefully. The batch ends with its client or its deadline.
     """
-    results: list[LoadResult] = []
-    for url in request.urls:
-        try:
-            await dep.page.goto(url, timeout=60_000)
-            await dep.page.wait_for_load_state("domcontentloaded", timeout=30_000)
-            try:
-                await dep.page.wait_for_load_state("networkidle", timeout=15_000)
-            except PlaywrightTimeoutError:
-                logger.debug("networkidle timed out for %s; extracting anyway", url)
-            content = await _extract_content(dep.page)
-        except Exception as exc:
-            logger.warning("Failed to load %s: %s", url, exc)
-            content = ""
-        results.append(LoadResult(page_content=content, metadata={"source": url}))
-    return results
+
+    async def batch() -> list[LoadResult]:
+        async with browser() as dep:
+            return await load_urls(request.urls, dep.page)
+
+    return await run_until_disconnect(batch(), http_request)

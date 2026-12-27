@@ -6,9 +6,10 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
+from starlette.datastructures import Headers
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.epub import Edition
 from src.models import LinkRequest
@@ -16,6 +17,50 @@ from src.utils import logger
 
 # Streamed deliveries: a stalled reader must not hold its slot or scratch.
 SEND_SECONDS = {"/v1/epub": 30, "/v1/relay": 120}
+# Room for every valid request, even 1 MiB of postData escaped as \uXXXX.
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+
+
+class LimitBody:
+    """Refuse an oversized request while it arrives, before anything parses it."""
+
+    def __init__(self, app: ASGIApp):
+        """Wrap the whole application."""
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Check the declared size first, then count what really arrives."""
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        refusal = JSONResponse({"detail": "Request body is too large"}, 413)
+        declared = Headers(scope=scope).get("content-length", "")
+        if declared.isdecimal() and int(declared[:20]) > MAX_REQUEST_BYTES:
+            return await refusal(scope, receive, send)
+        received, started = 0, False
+
+        async def counted() -> Message:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_REQUEST_BYTES:
+                raise HTTPException(413)  # stops whoever reads the body
+            return message
+
+        async def answer(message: Message) -> None:
+            nonlocal started
+            if received <= MAX_REQUEST_BYTES or started:
+                started = True
+                await send(message)
+
+        # Readers report the stop in different ways, so the answer is given here.
+        try:
+            await self.app(scope, counted, answer)
+        except Exception:
+            if received <= MAX_REQUEST_BYTES or started:
+                raise
+        if received > MAX_REQUEST_BYTES and not started:
+            await refusal(scope, receive, send)
+        return None
 
 
 class LogRequest(BaseHTTPMiddleware):

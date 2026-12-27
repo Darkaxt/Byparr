@@ -10,7 +10,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 
 from src.consts import HOST, LOG_LEVEL, PORT, VERSION
 from src.endpoints import health_check, router
-from src.middlewares import LogRequest
+from src.errors import install
+from src.middlewares import LimitBody, LogRequest
 from src.owui import router as owui_router
 from src.relay import router as relay_router
 from src.utils import get_browser, logger
@@ -23,6 +24,8 @@ logger.info("Log level set to %s", LOG_LEVEL_NAME)
 app = FastAPI(debug=LOG_LEVEL == logging.DEBUG, log_level=LOG_LEVEL)
 app.add_middleware(GZipMiddleware)
 app.add_middleware(LogRequest)
+app.add_middleware(LimitBody)  # outermost: before anything reads the body
+install(app)
 
 app.include_router(router=router)
 app.include_router(router=owui_router)

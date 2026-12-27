@@ -101,7 +101,7 @@ EXTERNAL_WEB_LOADER_URL=http://byparr:8191/load
 EXTERNAL_WEB_LOADER_API_KEY=your-secret-key  # Optional, must match OWUI_API_KEY
 ```
 
-The `/load` endpoint accepts `POST` requests with `{"urls": ["https://..."]}` and returns extracted text content for RAG pipelines.
+The `/load` endpoint accepts `POST` requests with `{"urls": ["https://..."]}` and returns extracted text content for RAG pipelines. A call takes at most 50 http(s) addresses and five minutes; pages that fail or come too late have empty content.
 
 ## Troubleshooting
 

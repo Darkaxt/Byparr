@@ -52,6 +52,9 @@ from src.utils import (
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 
+# After maxTimeout, to read the settled page or fetch its PDF.
+FINISH_SECONDS = 30
+
 router = APIRouter()
 router.post("/v1/epub")(deliver)
 
@@ -201,6 +204,24 @@ async def read_item(
         result = await _run_scripted_request(request, dep, http_request)
         result.request_id = UUID(request_id) if request_id else None
         return result
+    # Page calls have no limit of their own: a script that never yields would
+    # hold the only browser for good.
+    try:
+        async with asyncio.timeout(request.max_timeout + FINISH_SECONDS):
+            return await _read_page(request, dep, request_id, timer=timer)
+    except TimeoutError:
+        logger.error("The page did not respond in time")
+        raise HTTPException(408, "The page did not respond in time") from None
+
+
+async def _read_page(
+    request: LinkRequest,
+    dep: BrowserDepClass,
+    request_id: str | None,
+    *,
+    timer: TimeoutTimer | Deadline | None,
+) -> LinkResponse:
+    """Navigate, solve and read one page without scripts."""
     start_time = int(time.time() * 1000)
     timer = timer or TimeoutTimer(duration=request.max_timeout)
     request.url = request.url.replace('"', "").strip()

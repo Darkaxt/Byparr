@@ -4,9 +4,12 @@ from http import HTTPStatus
 from fastapi import HTTPException
 from playwright.async_api import Page, Response
 
+from src.engine import Error as PlaywrightError
 from src.http_policy import browser_notice
 from src.models import LinkRequest
 from src.utils import logger
+
+MAX_PDF_BYTES = 64 * 1024 * 1024
 
 
 async def build_response_content(
@@ -41,7 +44,7 @@ async def build_response_content(
             return content_type, base64.b64encode(await page_request.body()).decode(
                 "ascii"
             )
-        return await fetch_pdf_content(page)
+        return content_type, await fetch_pdf_content(page, page_request)
 
     if mime in {"application/epub+zip", "application/octet-stream"}:
         raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unsupported binary response")
@@ -56,12 +59,23 @@ async def build_response_content(
     return content_type, response_content
 
 
-async def fetch_pdf_content(page: Page) -> tuple[str, str]:
-    """Fetch raw PDF bytes as base64, falling back to viewer HTML on failure."""
+async def fetch_pdf_content(page: Page, shown: Response) -> str:
+    """Fetch the PDF again as base64: the browser keeps only its own viewer."""
+    declared = shown.headers.get("content-length", "")
+    if declared.isdecimal() and int(declared[:20]) > MAX_PDF_BYTES:
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, "PDF is too large")
     try:
-        fetch_response = await page.request.fetch(page.url)
-        response_content = base64.b64encode(await fetch_response.body()).decode("ascii")
-    except Exception:
-        logger.exception("Failed to fetch PDF bytes, falling back to viewer HTML")
-        return "text/html", await page.content()
-    return "application/pdf", response_content
+        fetched = await page.request.fetch(page.url)
+        data = await fetched.body()
+    except PlaywrightError as error:
+        logger.error("Could not fetch the PDF: %s", type(error).__name__)
+        raise HTTPException(
+            HTTPStatus.BAD_GATEWAY, "Could not retrieve the PDF"
+        ) from None
+    if len(data) > MAX_PDF_BYTES:
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, "PDF is too large")
+    # The second answer can be an error page or a login form instead. Readers
+    # accept a PDF whose signature starts within the first 1024 bytes.
+    if fetched.status != shown.status or b"%PDF-" not in data[:1024]:
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, "Could not retrieve the PDF")
+    return base64.b64encode(data).decode("ascii")
