@@ -33,8 +33,9 @@ from src.models import (
     Solution,
 )
 from src.proxy import select_proxy
-from src.relay import relay_admission
+from src.relay import relay_status
 from src.scripting import BrowserScript
+from src.usage import usage
 from src.utils import (
     BrowserDepClass,
     BrowserFactory,
@@ -64,8 +65,14 @@ async def readiness() -> dict[str, object]:
         "version": VERSION,
         "browser": browser_admission.status(),
         "http": http_admission.status(),
-        "relay": relay_admission.status(),
+        "relay": relay_status(),
     }
+
+
+@router.get("/usage")
+async def browser_usage() -> dict[str, object]:
+    """Report browser work by site since the start, without paths or queries."""
+    return usage.report()
 
 
 @router.get("/queue/{request_id}")
@@ -113,8 +120,7 @@ async def dispatch_item(
         request.transport == "auto"
         and (request.cmd != "request.get" or request.has_scripts)
     ):
-        async with browser() as dep:
-            return await read_item(request, dep, http_request)
+        return await _browse(request, browser, http_request)
 
     request_id = (
         getattr(http_request.state, "byparr_request_id", None)
@@ -145,18 +151,33 @@ async def dispatch_item(
         # selected proxy, but never transplant HTTP cookies into Firefox.
         # The HTTP queue, redirects and subsequent browser acquisition share
         # this one deadline; legacy browser-only queue timing is unchanged.
-        async def fallback() -> LinkResponse:
-            async with browser() as dep:
-                return await read_item(request, dep, http_request, timer=deadline)
-
         async with asyncio.timeout(deadline.require()):
-            response = await run_until_disconnect(fallback(), http_request)
+            response = await run_until_disconnect(
+                _browse(request, browser, http_request, timer=deadline), http_request
+            )
             response.start_timestamp = result.response.start_timestamp
             return response
     except HTTPPolicyError as error:
         raise HTTPException(error.status_code, str(error)) from None
     except TimeoutError:
         raise HTTPException(408, "HTTP-first operation exceeded maxTimeout") from None
+
+
+async def _browse(
+    request: LinkRequest,
+    browser: BrowserFactory,
+    http_request: Request | None,
+    *,
+    timer: Deadline | None = None,
+) -> LinkResponse:
+    """Run one request in its own browser and count it for its site."""
+    started, response = time.monotonic(), None
+    try:
+        async with browser() as dep:
+            response = await read_item(request, dep, http_request, timer=timer)
+        return response
+    finally:
+        usage.record(request, response, started)
 
 
 async def read_item(

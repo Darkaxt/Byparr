@@ -110,7 +110,7 @@ class DispatchAPITests(TestCase):
             finally:
                 events.append("close")
 
-        async def execute(request, actual_dep, http_request):
+        async def execute(request, actual_dep, http_request, **_options):
             self.assertIs(actual_dep, dep)
             events.append((request.cmd, request.has_scripts, request.post_data))
             return LinkResponse(

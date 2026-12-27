@@ -382,7 +382,7 @@ def test_disconnect_while_waiting_cancels_the_solve(api, site):
 async def test_clearance_scope_and_bound(monkeypatch):
     async def solver(url):
         host = parse_url(url).origin[1]
-        return relay.Clearance(host.removeprefix("www."), "v", AGENT)
+        return relay.Clearance("." + host.removeprefix("www."), "v", AGENT)
 
     store = relay.Clearances(solver)
     await store.refresh(parse_url("https://www.a.test/x"), Deadline(5))
@@ -391,6 +391,51 @@ async def test_clearance_scope_and_bound(monkeypatch):
     monkeypatch.setattr(relay, "MAX_SITES", 1)
     await store.refresh(parse_url("https://b.test/"), Deadline(5))
     assert store.find("a.test") is None and store.find("b.test")
+
+
+@pytest.mark.asyncio
+async def test_host_only_clearance_stays_on_its_host():
+    scopes = iter(["a.test", ".a.test", "a.test", "sub.a.test"])
+
+    async def solver(_url):
+        return relay.Clearance(next(scopes), "v", AGENT)
+
+    store = relay.Clearances(solver)
+    target = parse_url("https://a.test/x")
+    await store.refresh(target, Deadline(5))
+    assert store.find("a.test") and store.find("sub.a.test") is None
+    await store.refresh(target, Deadline(5))
+    assert store.find("a.test").domain == ".a.test", "a renewal must not stay hidden"
+    await store.refresh(target, Deadline(5))
+    assert store.find("a.test").domain == "a.test"
+    assert store.find("sub.a.test").domain == ".a.test"
+    await store.refresh(parse_url("https://sub.a.test/"), Deadline(5))
+    assert store.find("sub.a.test").domain == "sub.a.test"
+
+
+def test_a_renewed_clearance_replaces_the_old_one(api, site):
+    """The site renews under a wider scope: only the new value may be sent."""
+    assert call(api, site.base + "/cf/page").status_code == 200
+    site.accepted = "expired"
+    assert call(api, site.base + "/cf/page").status_code == 200
+    assert site.seen[-1][2]["Cookie"] == "cf_clearance=pass2"
+
+
+def test_requests_waiting_for_a_solve_are_counted_and_limited(api, site, monkeypatch):
+    monkeypatch.setattr(relay, "MAX_WAITERS", 2)
+    site.solve_delay = 2
+    with ThreadPoolExecutor(2) as pool:
+        waiting = [pool.submit(call, api, f"{site.base}/cf/image{n}") for n in range(2)]
+        limit = time.monotonic() + 1.5
+        while (status := api.get("/ready").json()["relay"])["solving"] < 2:
+            assert time.monotonic() < limit, status
+            time.sleep(0.02)
+        assert (status["active"], status["queued"]) == (0, 0)
+        assert call(api, site.base + "/cf/image3").status_code == 503
+        assert call(api, site.base + "/echo").status_code == 200
+        assert [w.result().content for w in waiting] == [IMAGE, IMAGE]
+    assert site.solves == 1
+    assert api.get("/ready").json()["relay"]["solving"] == 0
 
 
 def test_bodyless_answers_keep_their_status(api, site):

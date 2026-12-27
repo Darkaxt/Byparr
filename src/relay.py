@@ -54,6 +54,7 @@ CLEARANCE = "cf_clearance"
 IMPERSONATE = "firefox160"
 SOLVE_SECONDS = 90
 MAX_SITES = 64
+MAX_WAITERS = 64
 MAX_BODY = 1024 * 1024
 MAX_RESPONSE = 64 * 1024 * 1024
 MAX_COOKIE_PAIRS = 128
@@ -136,7 +137,7 @@ class RelayRequest(BaseModel):
 
 @dataclass(frozen=True, repr=False)
 class Clearance:
-    domain: str
+    domain: str  # as the browser reports it: a leading dot includes subdomains
     value: str
     user_agent: str
 
@@ -160,7 +161,7 @@ async def browser_clearance(url: str) -> Clearance:
         raise HTTPPolicyError(ErrorKind.NETWORK) from None
     for cookie in cookies:
         if cookie["name"] == CLEARANCE and agent:
-            return Clearance(cookie["domain"].lstrip("."), cookie["value"], agent)
+            return Clearance(cookie["domain"].lower(), cookie["value"], agent)
     raise HTTPPolicyError(ErrorKind.CHALLENGE)
 
 
@@ -183,8 +184,8 @@ class Clearances:
     def find(self, host: str) -> Clearance | None:
         """Return the most specific clearance whose cookie covers this host."""
         labels = host.split(".")
-        for index in range(len(labels)):
-            domain = ".".join(labels[index:])
+        parents = ("." + ".".join(labels[index:]) for index in range(len(labels)))
+        for domain in (host, *parents):
             if domain in self._sites:
                 self._sites.move_to_end(domain)
                 return self._sites[domain]
@@ -192,6 +193,8 @@ class Clearances:
 
     async def _run(self, url: str) -> None:
         clearance = await self._solver(url)
+        # A stale host-only entry would hide a new one for the whole domain.
+        self._sites.pop(parse_url(url).origin[1], None)
         self._sites[clearance.domain] = clearance
         self._sites.move_to_end(clearance.domain)
         while len(self._sites) > MAX_SITES:
@@ -212,8 +215,15 @@ class Clearances:
         solve.task.add_done_callback(finished)
         return solve
 
+    @property
+    def waiting(self) -> int:
+        """Count requests waiting for a solve; they hold no fetch slot."""
+        return sum(solve.waiters for solve in self._solves.values())
+
     async def refresh(self, target: ParsedURL, deadline: Deadline) -> None:
         """Join or start this host's solve; stop it once nobody waits for it."""
+        if self.waiting >= MAX_WAITERS:
+            raise HTTPPolicyError(ErrorKind.BUSY)
         host = target.origin[1]
         solve = self._solves.get(host) or self._start(host, target.url)
         solve.waiters += 1
@@ -231,6 +241,14 @@ class Clearances:
 
 
 clearances = Clearances(browser_clearance)
+
+
+def relay_status() -> dict[str, int]:
+    """Report fetch slots and the requests waiting for a browser solve."""
+    return relay_admission.status() | {
+        "solving": clearances.waiting,
+        "solvingLimit": MAX_WAITERS,
+    }
 
 
 async def _lookup(host: str, port: int) -> list[str]:
@@ -283,6 +301,23 @@ def _load_cookies(session: AsyncSession, job: RelayRequest, target: ParsedURL) -
         if separator and name and name != CLEARANCE:
             morsel = CurlMorsel(name, value, hostname=target.origin[1], secure=secure)
             session.cookies.update_cookies_from_curl([morsel])
+
+
+def _load_clearance(session: AsyncSession, clearance: Clearance) -> None:
+    """Hold exactly one clearance, scoped as the browser received it."""
+    from curl_cffi.requests.cookies import CurlMorsel  # noqa: PLC0415 - optional engine
+
+    jar = session.cookies.jar
+    for cookie in [c for c in jar if c.name == CLEARANCE]:
+        jar.clear(cookie.domain, cookie.path, cookie.name)
+    morsel = CurlMorsel(
+        CLEARANCE,
+        clearance.value,
+        hostname=clearance.domain,
+        subdomains=clearance.domain.startswith("."),
+        secure=True,
+    )
+    session.cookies.update_cookies_from_curl([morsel])
 
 
 def _hop_headers(
@@ -338,9 +373,7 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
         addresses = await _bounded(public_addresses(host, port), deadline)
         clearance = clearances.find(host)
         if clearance is not None:
-            session.cookies.set(
-                CLEARANCE, clearance.value, domain="." + clearance.domain, secure=True
-            )
+            _load_clearance(session, clearance)
         async with AsyncExitStack() as attempt:
             await attempt.enter_async_context(relay_admission.transaction(deadline))
             # Pin the checked addresses: a second lookup could answer differently.

@@ -65,7 +65,8 @@ base64 of a JSON array of `[name, value]` pairs without the clearance cookie and
 transfer headers. The outer `Content-Type` is always `application/octet-stream`.
 Any other status is a relay failure with `detail`: 408 not solved or not
 answered in time, 413 over 64 MiB, 422 invalid request or non-public target, 502
-unreachable target or refused redirect, 503 queue full or a proxy is configured. A response that fails
+unreachable target or refused redirect, 503 queue full, too
+many requests waiting for a solve, or a proxy is configured. A response that fails
 midway is cut off, never ended as if it were complete.
 
 - One browser solve per site, shared by simultaneous requests, only when the
@@ -78,7 +79,11 @@ midway is cut off, never ended as if it were complete.
   link-local, shared (100.64.0.0/10) or multicast, and connected to the checked
   address. The redirect rules below apply; across origins `Referer` is reduced
   to its origin and other caller headers are dropped.
-- Eight active fetches and 64 waiting, shown as `relay` in `/ready`. A
+- A clearance goes only to the hosts the site issued it for: its exact host, or
+  the whole domain when the cookie says so.
+- Eight active fetches and 64 waiting, shown as `relay` in `/ready`. Requests
+  waiting for a browser solve hold no fetch slot; at most 64 may wait, shown as
+  `solving`, and more are refused with 503. A
   client that stops reading is not covered by `maxTimeout`: it is cut off 120
   seconds after its response started.
 - Clearances are for at most 64 sites and disappear on restart. Nothing is
@@ -104,6 +109,11 @@ midway is cut off, never ended as if it were complete.
   `active`, `queued`, `limit` and `queueLimit`. Existing `browser` fields
   are unchanged. `/health` retains its existing browser health probe;
   `/load` and `/v1/epub` are unchanged in transport selection.
+- `/usage` counts browser requests by site since the start, in memory only:
+  requests, failures and seconds, how many plain GETs came back with a
+  Cloudflare clearance (`cleared`), and how many of those a clearance reused for
+  30 minutes would have saved (`repeats`, `repeatSeconds`). Seconds include the
+  queue. It shows site names to the service's callers, never paths or queries.
 - `/queue/{requestId}` keeps the previous live position/total/state fields.
   HTTP tickets additionally report `transport: "http"`. While auto changes
   admissions, a brief handoff can have no queue ticket (404); the request ID
