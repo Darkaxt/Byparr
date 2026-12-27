@@ -17,7 +17,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from http import HTTPMethod, HTTPStatus
 from http.cookies import CookieError, SimpleCookie
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import urljoin
 
@@ -58,6 +58,9 @@ MAX_BODY = 1024 * 1024
 MAX_RESPONSE = 64 * 1024 * 1024
 MAX_COOKIE_PAIRS = 128
 MAX_REPEATS = 2
+IPV6 = 6
+# Outside it, "global" forms can still embed a private IPv4 address (NAT64).
+_IPV6_UNICAST = ip_network("2000::/3")
 _NO_BODY = frozenset({204, 205, 304})
 # Owned by the solver identity or by this hop's connection.
 _IGNORED = frozenset(
@@ -245,7 +248,11 @@ async def public_addresses(host: str, port: int) -> list[str]:
         raise HTTPPolicyError(ErrorKind.NETWORK) from None
     for address in addresses:
         ip = ip_address(address)
-        if not ip.is_global or ip.is_multicast:
+        if (
+            not ip.is_global
+            or ip.is_multicast
+            or (ip.version == IPV6 and ip not in _IPV6_UNICAST)
+        ):
             raise HTTPPolicyError(ErrorKind.NON_PUBLIC)
     return addresses
 
