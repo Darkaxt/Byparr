@@ -461,6 +461,11 @@ def response_disposition(
     return Disposition.RESPONSE
 
 
+def is_pdf(body: bytes) -> bool:
+    """Recognize a PDF as readers do: its signature starts in the first 1 KiB."""
+    return b"%PDF-" in body[:1024]
+
+
 def format_response(
     body: bytes, headers: Mapping[str, str], *, cookies_only: bool = False
 ) -> tuple[str, str]:
@@ -470,6 +475,9 @@ def format_response(
     content_type = header(headers, "content-type", "text/html")
     mime = content_mime(content_type)
     if mime == "application/pdf":
+        # An error page under this type must not be saved as a document.
+        if not is_pdf(body):
+            raise HTTPPolicyError(ErrorKind.UNSUPPORTED_CONTENT)
         return content_type, base64.b64encode(body).decode("ascii")
     if mime.startswith("text/") or mime == "application/json" or mime.endswith("+json"):
         msg = Message()

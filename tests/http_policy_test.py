@@ -230,9 +230,11 @@ class ResponseTests(IsolatedAsyncioTestCase):
             "x",
         )
         self.assertEqual(
-            format_response(b"%PDF", {"content-type": "application/pdf"}),
-            ("application/pdf", "JVBERg=="),
+            format_response(b"%PDF-", {"content-type": "Application/PDF"}),
+            ("Application/PDF", "JVBERi0="),
         )
+        with self.assertRaises(HTTPPolicyError):
+            format_response(b"<p>Denied</p>", {"content-type": "application/pdf"})
         self.assertEqual(
             format_response(b"raw", {}, cookies_only=True), ("text/html", "")
         )

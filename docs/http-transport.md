@@ -45,9 +45,10 @@ configured proxy identity. HTTP does not inherit ambient proxy variables.
 - A 422 names the field and the problem, never the value.
 - A browser request without scripts ends 30 seconds after `maxTimeout` at the
   latest (408), also when the page's own script never yields. Queue time is extra.
-- A PDF shown by the browser is fetched again for its bytes. Another status than
-  the page had, no PDF signature or more than 64 MiB is a 502.
-- If the browser does not close within a minute, the service ends itself and
+- A PDF is returned only with a PDF signature, otherwise the answer is a 502. The
+  browser fetches a shown PDF again for its bytes; another status than the page
+  had or more than 64 MiB is a 502 too.
+- If a page context or the browser takes over a minute to close, the service ends itself and
   relies on the container's restart policy; two browsers never run side by side.
 
 ## Relay: pages and images through a solved clearance

@@ -88,16 +88,23 @@ def test_late_browser_error_is_reported_without_its_message(caplog):
     assert "PRIVATE_MARKER" not in response.text + caplog.text
 
 
-async def pdf(first=200, second=200, body=b"%PDF-1.7 x", length="10"):
+async def pdf(
+    first=200,
+    second=200,
+    body=b"%PDF-1.7 x",
+    length="10",
+    mime="application/pdf",
+    cmd="request.get",
+):
     """Read a page the browser shows as PDF; the file itself is fetched again."""
-    dep = dependency(first, "application/pdf")
+    dep = dependency(first, mime, body)
     shown = dep.page.goto.return_value
     shown.headers["content-length"] = length
     fetched = dep.page.request.fetch.return_value
     fetched.status, fetched.body.return_value = second, body
     return await build_response_content(
         dep.page,
-        LinkRequest(url="https://example.test/file.pdf"),
+        LinkRequest(url="https://example.test/file.pdf", cmd=cmd),
         shown,
         challenge_detected=False,
         page_html=None,
@@ -108,6 +115,7 @@ async def pdf(first=200, second=200, body=b"%PDF-1.7 x", length="10"):
 async def test_pdf_is_returned_with_its_own_status():
     """A real PDF passes, also one behind an error status or a short preamble."""
     assert await pdf() == ("application/pdf", "JVBERi0xLjcgeA==")
+    assert (await pdf(mime="Application/PDF"))[1] == "JVBERi0xLjcgeA=="
     assert (await pdf(first=404, second=404))[0] == "application/pdf"
     assert (await pdf(body=b"\r\n%PDF-1.4"))[0] == "application/pdf"
 
@@ -120,6 +128,8 @@ async def test_pdf_is_returned_with_its_own_status():
         {"second": 403},
         {"body": b"<html>Sign in</html>"},
         {"body": b""},
+        {"body": b"<html>Sign in</html>", "cmd": "request.post"},
+        {"body": b"<html>Sign in</html>", "mime": "Application/PDF"},
         {"length": str(MAX_PDF_BYTES + 1)},
     ],
 )

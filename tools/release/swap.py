@@ -85,10 +85,11 @@ def replace(text):
 
 def start(image):
     # A request can still arrive after the idle check. The stopping service takes
-    # no new ones and finishes those it has, for up to two minutes.
+    # no new ones and finishes those it has. The longest, a page batch, takes five
+    # minutes; normally this ends in seconds.
     docker(
         *("compose", "-f", str(ACTIVE), "up", "-d", "--pull", "never"),
-        *("--timeout", "120"),
+        *("--timeout", "360"),
     )
     for _ in range(60):
         state = inspect()
