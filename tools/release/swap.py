@@ -1,14 +1,18 @@
 """
-Switch production to a qualified image, on the server; go back if it fails.
+Switch production to the image that qualify.sh passed; go back if it fails.
 
-usage: swap.py SHA. Waits for an idle service, keeps the old Compose file as the
-rollback and prints every changed limit or setting.
+Runs on the server. Waits for an idle service, keeps the old Compose file as the
+rollback and prints every changed limit or setting. Exit 1: production is as it
+was. Exit 2: the old version could not be restored either and needs attention.
 """
 
 # ruff: noqa: INP001, T201, S603, S607, D103, ANN002 - standalone operator script
 
+import contextlib
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -16,6 +20,7 @@ import urllib.request
 from pathlib import Path
 
 ACTIVE = Path("/opt/byparr/compose.yaml")
+BUILD = Path("/opt/byparr-build")
 SAME = [
     "NanoCpus",
     "Memory",
@@ -39,21 +44,21 @@ def docker(*args):
 
 
 def ready():
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8191/ready", timeout=3) as reply:
-            return json.load(reply)
-    except Exception:
-        return None
+    with (
+        contextlib.suppress(OSError, ValueError),
+        urllib.request.urlopen("http://127.0.0.1:8191/ready", timeout=3) as reply,
+    ):
+        return json.load(reply)
+    return None
 
 
 def idle():
     """Check every queue, and open streams, which outlive their browser slot."""
     status = ready()
     if not status or any(
-        status[part][count]
+        status[part].get(count)
         for part in ("browser", "http", "relay")
         for count in ("active", "queued", "solving")
-        if count in status[part]
     ):
         return False
     # Local port 8191 in state ESTABLISHED: somebody still receives a file.
@@ -67,22 +72,60 @@ def inspect():
     return json.loads(docker("inspect", "byparr"))[0]
 
 
+def replace(text):
+    """Swap the whole file at once; a reader never sees a part of it."""
+    draft = ACTIVE.with_suffix(".new")
+    with draft.open("w") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    draft.chmod(ACTIVE.stat().st_mode)
+    draft.replace(ACTIVE)
+
+
 def start(image):
     docker("compose", "-f", str(ACTIVE), "up", "-d", "--pull", "never")
     for _ in range(60):
         state = inspect()
         health = state["State"].get("Health", {}).get("Status")
         if state["Image"] == image and health == "healthy" and ready():
-            return True
+            return
         time.sleep(1)
-    return False
+    message = "not healthy within a minute"
+    raise RuntimeError(message)
 
 
-def main(sha):
+def restore(text, image, cause):
+    """Put the old version back and prove it, whatever stopped the swap."""
+    for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(name, signal.SIG_IGN)
+    try:
+        replace(text)
+        start(image)
+    except Exception as error:
+        print(f"RESTORE FAILED {error!r} after {cause!r}: needs attention", flush=True)
+        sys.exit(2)
+    sys.exit(f"FAILED {cause!r}; the old version is back and healthy")
+
+
+def wait_until_idle():
+    streak = 0
+    for _ in range(240):  # two idle readings in a row, so nobody is cut off
+        streak = streak + 1 if idle() else 0
+        if streak > 1:
+            return
+        time.sleep(0.5)
+    sys.exit("Busy for two minutes; nothing changed")
+
+
+def main():
+    revision, image = (BUILD / "QUALIFIED").read_text().split()
+    if revision != (BUILD / "REVISION").read_text().strip():
+        sys.exit("The staged source is not the qualified one; nothing changed")
+    if docker("image", "inspect", image, "--format", "{{.Id}}") != image:
+        sys.exit("The qualified image is gone; nothing changed")
+    sha = revision[:7]
     old, before = inspect(), ACTIVE.read_text()
-    image = docker(
-        "image", "inspect", f"local/byparr-post:cand-{sha}", "--format", "{{.Id}}"
-    )
     after = before.replace(old["Image"], image)
     after, versions = re.subn(
         r"(\n      VERSION: ).*", rf"\g<1>custom-post-relay-{sha}", after
@@ -92,25 +135,17 @@ def main(sha):
     )
     if old["Image"] not in before or (versions, labels) != (1, 1):
         sys.exit("Compose does not match the running service; nothing changed")
-    streak = 0
-    for _ in range(240):  # two idle readings in a row, so nobody is cut off
-        streak = streak + 1 if idle() else 0
-        if streak > 1:
-            break
-        time.sleep(0.5)
-    else:
-        sys.exit("Busy for two minutes; nothing changed")
+    wait_until_idle()
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     backup = ACTIVE.with_name(f"compose.rollback-pre-{sha}-{stamp}.yaml")
     backup.write_text(before)
-    ACTIVE.write_text(after)
+    for name in (signal.SIGTERM, signal.SIGHUP):  # a lost connection, too
+        signal.signal(name, signal.default_int_handler)
     try:
-        healthy = start(image)
-    except Exception:
-        healthy = False
-    if not healthy:
-        ACTIVE.write_text(before)
-        sys.exit(f"FAILED, rolled back; old version healthy: {start(old['Image'])}")
+        replace(after)
+        start(image)
+    except BaseException as cause:
+        restore(before, old["Image"], cause)
     new = inspect()
     changed = [k for k in SAME if new["HostConfig"][k] != old["HostConfig"][k]]
     settings = set(new["Config"]["Env"]) ^ set(old["Config"]["Env"])
@@ -119,4 +154,5 @@ def main(sha):
     print("healthy", image, "rollback", backup.name)
 
 
-main(sys.argv[1])
+if __name__ == "__main__":
+    main()

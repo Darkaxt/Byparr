@@ -7,10 +7,11 @@ written to disk or logged, and no path, query, cookie or body is kept.
 
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from urllib.parse import urlsplit
 
 from src.models import LinkRequest, LinkResponse
+from src.utils import BrowserWork
 
 CLEARANCE = "cf_clearance"
 # Cloudflare's default clearance lifetime.
@@ -22,11 +23,24 @@ MAX_HOSTS = 200
 class Site:
     requests: int = 0
     failed: int = 0
-    seconds: float = 0
+    seconds: float = 0  # holding the browser, from admission until it closed
+    challenged: int = 0  # a Cloudflare challenge was really seen
     cleared: int = 0  # plain GETs answered with a clearance cookie
     repeats: int = 0  # of those, within one clearance's lifetime
     repeat_seconds: float = 0
     solved_at: float | None = None
+
+    def add(self, other: Site) -> None:
+        """Keep the totals of a site that is no longer listed."""
+        for name in _TOTALS:
+            setattr(self, name, getattr(self, name) + getattr(other, name))
+
+    def totals(self) -> dict[str, float]:
+        """Return the counters without the internal timestamp."""
+        return {name: round(getattr(self, name), 1) for name in _TOTALS}
+
+
+_TOTALS = tuple(field.name for field in fields(Site) if field.name != "solved_at")
 
 
 class Usage:
@@ -36,11 +50,19 @@ class Usage:
         """Start empty; a restart starts a new measurement."""
         self._started = time.monotonic()
         self._sites: OrderedDict[str, Site] = OrderedDict()
+        self._unlisted, self._unlisted_sites = Site(), 0
 
     def record(
-        self, request: LinkRequest, response: LinkResponse | None, started: float
+        self,
+        request: LinkRequest,
+        response: LinkResponse | None,
+        work: BrowserWork | None,
     ) -> None:
-        """Add one finished browser request; None means it failed."""
+        """
+        Add one finished browser request; no response means it failed.
+
+        Without work it never got a page, so it counts no browser time.
+        """
         try:
             host = urlsplit(request.url).hostname
         except ValueError:
@@ -51,9 +73,12 @@ class Usage:
         site = self._sites.setdefault(host, Site())
         self._sites.move_to_end(host)
         if len(self._sites) > MAX_HOSTS:
-            self._sites.popitem(last=False)
+            self._unlisted.add(self._sites.popitem(last=False)[1])
+            self._unlisted_sites += 1
+        started = work.admitted if work else now
         site.requests += 1
         site.seconds += now - started
+        site.challenged += bool(work and work.challenged)
         if response is None:
             site.failed += 1
             return
@@ -76,17 +101,9 @@ class Usage:
         sites = sorted(self._sites.items(), key=lambda item: -item[1].seconds)
         return {
             "sinceSeconds": round(time.monotonic() - self._started),
-            "sites": {
-                host: {
-                    "requests": site.requests,
-                    "failed": site.failed,
-                    "seconds": round(site.seconds, 1),
-                    "cleared": site.cleared,
-                    "repeats": site.repeats,
-                    "repeatSeconds": round(site.repeat_seconds, 1),
-                }
-                for host, site in sites
-            },
+            "sites": {host: site.totals() for host, site in sites},
+            # The least recent sites leave the list, never the totals.
+            "unlisted": {"sites": self._unlisted_sites, **self._unlisted.totals()},
         }
 
 

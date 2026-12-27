@@ -1,7 +1,7 @@
 #!/bin/sh
 # usage: container.sh IMAGE test|serve ARGS...   (run in the build folder)
 # test:  disposable container without network, with the staged test packages
-# serve: background candidate "byparr-cand" on 127.0.0.1:8193
+# serve: background candidate "byparr-cand" on 127.0.0.1:8193; prints its ID
 # Same limits as production.
 set -e
 image=$1; mode=$2; shift 2

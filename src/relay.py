@@ -13,7 +13,11 @@ import json
 import socket
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+)
 from dataclasses import dataclass
 from http import HTTPMethod, HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -357,6 +361,25 @@ def _is_clearance(value: str) -> bool:
         return value.lstrip().startswith(CLEARANCE + "=")
 
 
+@asynccontextmanager
+async def _transfer(
+    stream: AbstractAsyncContextManager[Response],
+) -> AsyncIterator[Response]:
+    """Close a transfer without repeating the cancellation that ended it."""
+    upstream = await stream.__aenter__()
+    try:
+        yield upstream
+    finally:
+        try:
+            await stream.__aexit__(None, None, None)
+        except asyncio.CancelledError:
+            # A client that left cancels curl-cffi's own task too; closing then
+            # raises again although nobody is cancelling this request any more.
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+
+
 async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
     """Follow the operation to its final response; the stack owns what stays open."""
     deadline = Deadline(job.timeout / 1000)
@@ -370,12 +393,12 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
     while True:
         hop = chain.current
         _, host, port = hop.target.origin
-        addresses = await _bounded(public_addresses(host, port), deadline)
-        clearance = clearances.find(host)
-        if clearance is not None:
-            _load_clearance(session, clearance)
         async with AsyncExitStack() as attempt:
             await attempt.enter_async_context(relay_admission.transaction(deadline))
+            addresses = await _bounded(public_addresses(host, port), deadline)
+            clearance = clearances.find(host)
+            if clearance is not None:
+                _load_clearance(session, clearance)
             # Pin the checked addresses: a second lookup could answer differently.
             literal = [f"[{a}]" if ":" in a else a for a in addresses]
             session.curl_options[CurlOpt.RESOLVE] = [
@@ -383,15 +406,17 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
             ]
             upstream = await _bounded(
                 attempt.enter_async_context(
-                    session.stream(
-                        hop.method,
-                        hop.target.url,
-                        data=hop.body,
-                        headers=_hop_headers(job, hop, clearance),
-                        timeout=deadline.require(),
-                        allow_redirects=False,
-                        quote=False,
-                        stream_buffer_chunks=8,
+                    _transfer(
+                        session.stream(
+                            hop.method,
+                            hop.target.url,
+                            data=hop.body,
+                            headers=_hop_headers(job, hop, clearance),
+                            timeout=deadline.require(),
+                            allow_redirects=False,
+                            quote=False,
+                            stream_buffer_chunks=8,
+                        )
                     )
                 ),
                 deadline,

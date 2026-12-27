@@ -370,6 +370,15 @@ def test_stalled_reader_releases_its_slot(api, site, monkeypatch):
         wait_idle(api)
 
 
+def test_client_leaving_midway_is_not_an_error(api, site, caplog):
+    for _ in range(5):
+        with api.stream("POST", "/v1/relay", json={"url": site.base + "/drip"}) as r:
+            next(r.iter_raw(1))
+    wait_idle(api)
+    time.sleep(0.2)
+    assert not [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+
+
 def test_disconnect_while_waiting_cancels_the_solve(api, site):
     site.solve_delay = 30
     with pytest.raises(httpx2.TimeoutException):

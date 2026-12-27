@@ -171,13 +171,16 @@ async def _browse(
     timer: Deadline | None = None,
 ) -> LinkResponse:
     """Run one request in its own browser and count it for its site."""
-    started, response = time.monotonic(), None
+    work = finished = None
     try:
         async with browser() as dep:
+            work = dep.work
             response = await read_item(request, dep, http_request, timer=timer)
+        # A deadline while closing still fails the request.
+        finished = response
         return response
     finally:
-        usage.record(request, response, started)
+        usage.record(request, finished, work)
 
 
 async def read_item(
@@ -507,6 +510,8 @@ async def _settle_document(
         return True, None
     challenged = await challenge_present(dep.page)
     if challenged:
+        if dep.work is not None:
+            dep.work.challenged = True
         await solve_challenge(dep.page, timer)
     if not request.has_scripts:
         await _wait_for_networkidle(dep, timer)

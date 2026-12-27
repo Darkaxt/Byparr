@@ -1,6 +1,6 @@
 """Live acceptance on the server: Prowlarr's proxy test and the relay on real sites."""
 
-# ruff: noqa: INP001, T201, S310, S314, S607, PLR2004, D103, ANN003, ANN202 - standalone operator script
+# ruff: noqa: INP001, T201, S310, S314, S607, PLR2004, D103, ANN003, ANN202, FBT003 - standalone operator script
 
 import argparse
 import base64
@@ -8,6 +8,7 @@ import copy
 import json
 import re
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -18,7 +19,14 @@ from urllib.parse import urlsplit
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--candidate", action="store_true", help="test byparr-cand")
 CANDIDATE = parser.parse_args().candidate
+FAILURES = []
 API = f"http://127.0.0.1:{8193 if CANDIDATE else 8191}"
+
+
+def check(passed, text):
+    print("ok" if passed else "FAILED", text, flush=True)
+    if not passed:
+        FAILURES.append(text)
 
 
 def post(url, body, headers=None, timeout=100):
@@ -66,7 +74,8 @@ def prowlarr():
         host = next(field for field in proxy["fields"] if field["name"] == "host")
         host["value"] = "http://byparr-cand:8191/"
     status = post(base + "/test", proxy, key)[0]
-    print(f"prowlarr test {status}, saved settings unchanged {saved() == before}")
+    check(status == 200, f"prowlarr proxy test {status}")
+    check(saved() == before, "prowlarr settings unchanged")
 
 
 def basics():
@@ -85,14 +94,15 @@ def basics():
         ("redirect to private", -422, private, {}),
     ):
         status = relay(url, **job)[0]
-        print("ok" if status == expected else "FAILED", name, status)
+        check(status == expected, f"{name} {status}")
 
 
 def chapter(start, chapters, images):
     """Solve one site, then load a chapter's images together."""
     site = "/".join(start.split("/")[:3])
     status, body, seconds = relay(start, maxTimeout=90000)
-    print(f"{urlsplit(site).hostname}: first page {status} in {seconds:.1f}s")
+    host = urlsplit(site).hostname
+    check(status == 200, f"{host}: first page {status} in {seconds:.1f}s")
     best = []
     for url in list(dict.fromkeys(re.findall(chapters, body.decode())))[:8]:
         page = relay(url)[1].decode("utf-8", "replace")
@@ -104,7 +114,11 @@ def chapter(start, chapters, images):
         job = {"headers": {"Referer": site + "/"}}
         found = list(pool.map(lambda url: relay(url, **job), best[:30]))
     valid = sum(status == 200 and is_image(body) for status, body, _ in found)
-    print(f"  images {valid}/{len(found)} in {time.monotonic() - begin:.2f}s")
+    seconds = time.monotonic() - begin
+    check(
+        found and valid == len(found),
+        f"{host}: images {valid}/{len(found)} in {seconds:.2f}s",
+    )
 
 
 def challenged():
@@ -121,8 +135,13 @@ def challenged():
     )
 
 
+def guarded(part):
+    try:
+        part()
+    except Exception as error:
+        check(False, f"{part.__name__} stopped: {type(error).__name__}")
+
+
 with ThreadPoolExecutor(3) as workers:
-    for result in [workers.submit(part) for part in (prowlarr, basics, challenged)]:
-        result.result()
-with urllib.request.urlopen(API + "/ready") as ready:
-    print(ready.read().decode())
+    list(workers.map(guarded, (prowlarr, basics, challenged)))
+sys.exit(1 if FAILURES else 0)

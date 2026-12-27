@@ -110,10 +110,12 @@ midway is cut off, never ended as if it were complete.
   are unchanged. `/health` retains its existing browser health probe;
   `/load` and `/v1/epub` are unchanged in transport selection.
 - `/usage` counts browser requests by site since the start, in memory only:
-  requests, failures and seconds, how many plain GETs came back with a
-  Cloudflare clearance (`cleared`), and how many of those a clearance reused for
-  30 minutes would have saved (`repeats`, `repeatSeconds`). Seconds include the
-  queue. It shows site names to the service's callers, never paths or queries.
+  requests, failures, seconds holding the browser (without the queue) and
+  observed Cloudflare challenges. `cleared` counts plain GETs answered with a
+  clearance; `repeats` and `repeat_seconds` estimate what one clearance reused
+  for 30 minutes would have saved. At most 200 sites are listed; older ones are
+  summed under `unlisted`. It shows site names to the service's callers, never
+  paths or queries.
 - `/queue/{requestId}` keeps the previous live position/total/state fields.
   HTTP tickets additionally report `transport: "http"`. While auto changes
   admissions, a brief handoff can have no queue ticket (404); the request ID

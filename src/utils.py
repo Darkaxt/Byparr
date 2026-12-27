@@ -2,6 +2,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, NamedTuple, cast
 
@@ -51,9 +52,18 @@ def remaining_ms(timer: TimeoutTimer) -> float:
     return max(MIN_WAIT_MS, timer.remaining() * 1000)
 
 
+@dataclass
+class BrowserWork:
+    """What one browser lease did, for the usage counters."""
+
+    admitted: float
+    challenged: bool = False
+
+
 class BrowserDepClass(NamedTuple):
     page: Page
     context: BrowserContext
+    work: BrowserWork | None = None
 
 
 # Keep the same proxy header contract for eager and deferred browser consumers.
@@ -98,10 +108,10 @@ async def get_browser(
         http_request.state, "byparr_scripted", False
     )
 
-    async with (
-        browser_admission.transaction(http_request),
+    async with browser_admission.transaction(http_request):
+        work = BrowserWork(admitted=time.monotonic())
         # A deadline during close must not skip the driver and process cleanup.
-        uninterrupted_exit(
+        async with uninterrupted_exit(
             InvisiblePlaywright(
                 headless=True,
                 proxy=proxy_config,
@@ -114,17 +124,16 @@ async def get_browser(
                     "dom.security.https_first": False,
                 },
             )
-        ) as browser_raw,
-    ):
-        # InvisiblePlaywright yields a Browser instance
-        browser = cast("Browser", browser_raw)
-        context = (
-            await browser.new_context(bypass_csp=True, service_workers="block")
-            if scripted
-            else await browser.new_context()
-        )
-        try:
-            page = await context.new_page()
-            yield BrowserDepClass(page, context)
-        finally:
-            await context.close()
+        ) as browser_raw:
+            # InvisiblePlaywright yields a Browser instance
+            browser = cast("Browser", browser_raw)
+            context = (
+                await browser.new_context(bypass_csp=True, service_workers="block")
+                if scripted
+                else await browser.new_context()
+            )
+            try:
+                page = await context.new_page()
+                yield BrowserDepClass(page, context, work)
+            finally:
+                await context.close()
