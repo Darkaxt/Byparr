@@ -30,8 +30,9 @@ live() {
   timeout 170 python3 tools/release/live.py --candidate
   result=$?
   docker logs "$id" > candidate.log 2>&1 && [ -s candidate.log ] || { echo "FAILED log not readable"; result=1; }
-  if grep -A 60 Traceback candidate.log | tail -n 60 | grep .; then echo "FAILED errors in the log"; result=1; fi
-  if grep -ciE 'natomanga|webtoon|cf_clearance|postman' candidate.log; then echo "FAILED names or cookies in the log"; result=1; fi
+  # grep exits 1 when it read the whole log and found nothing; 2 is an error.
+  grep -A 60 Traceback candidate.log; [ $? = 1 ] || { echo "FAILED errors in the log"; result=1; }
+  grep -ciE 'natomanga|webtoon|cf_clearance|postman' candidate.log; [ $? = 1 ] || { echo "FAILED names or cookies in the log"; result=1; }
   # A candidate left running is a failure too; the trap covers interruptions.
   trap - EXIT
   docker stop "$id" > /dev/null || { echo "FAILED candidate still running"; result=1; }
