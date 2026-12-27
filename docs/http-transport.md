@@ -55,7 +55,7 @@ a native client that has Firefox's TLS and HTTP/2 fingerprint.
 |---|---|
 | `url` | Absolute http(s) URL on a public host |
 | `method` | `GET` (default), `HEAD` or `POST` |
-| `headers` | At most 64 and 16 KiB. The solver's own `User-Agent`, `Host`, `Content-Length`, `Connection`, `Accept-Encoding` and other connection headers win. `Cookie` is merged under the clearance |
+| `headers` | At most 64 and 16 KiB. The solver's own `User-Agent`, `Host`, `Content-Length`, `Connection`, `Accept-Encoding` and other connection headers win. `Cookie` is merged under the clearance and stays on exactly this host across redirects |
 | `body` | Base64, POST only, at most 1 MiB decoded |
 | `maxTimeout` | 1000 to 180000 milliseconds for the queue, the solve and reading the whole upstream body |
 
@@ -65,7 +65,7 @@ base64 of a JSON array of `[name, value]` pairs without the clearance cookie and
 transfer headers. The outer `Content-Type` is always `application/octet-stream`.
 Any other status is a relay failure with `detail`: 408 not solved or not
 answered in time, 413 over 64 MiB, 422 invalid request or non-public target, 502
-unreachable target or refused redirect, 503 queue full. A response that fails
+unreachable target or refused redirect, 503 queue full or a proxy is configured. A response that fails
 midway is cut off, never ended as if it were complete.
 
 - One browser solve per site, shared by simultaneous requests, only when the
@@ -83,7 +83,9 @@ midway is cut off, never ended as if it were complete.
   seconds after its response started.
 - Clearances are for at most 64 sites and disappear on restart. Nothing is
   written to disk; URLs, cookies and bodies are not logged. `X-Proxy-*` headers
-  are refused, because a clearance belongs to the configured exit address.
+  are refused, because a clearance belongs to the configured exit address. With
+  a configured proxy the relay answers 503: the proxy would resolve names itself,
+  so the public-address check could not hold.
 
 ## Execution and monitoring
 

@@ -84,6 +84,8 @@ def site(monkeypatch):
                 self.reply(302, b"", ("Location", "/cf/page"), ("Set-Cookie", "a=1"))
             elif path == "/posted":
                 self.reply(303, b"", ("Location", "/cf/page"))
+            elif path.startswith("/to/"):
+                self.reply(302, b"", ("Location", path.removeprefix("/to/")))
             elif path == "/private":
                 self.reply(302, b"", ("Location", "http://private.test/x"))
             elif path == "/gzip":
@@ -241,6 +243,34 @@ def test_redirect_cookies_reach_target_and_caller(api, site):
     result = call(api, site.base + "/hop")
     assert "a=1" in site.seen[-1][2]["Cookie"]
     assert ["set-cookie", "a=1"] in metadata(result)
+
+
+@pytest.mark.parametrize(
+    ("target", "sent"),
+    [("example.test", True), ("sub.example.test", False), ("other.test", False)],
+)
+def test_caller_cookie_stays_on_its_host(api, site, monkeypatch, target, sent):
+    async def addresses(host, port):
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(relay, "public_addresses", addresses)
+    port = site.base.rsplit(":", 1)[1]
+    result = call(
+        api,
+        f"http://example.test:{port}/to/http://{target}:{port}/echo",
+        headers={"Cookie": "token=caller-secret"},
+    )
+    assert result.status_code == 200, result.text
+    first, last = (seen[2].get("Cookie", "") for seen in site.seen)
+    assert "caller-secret" in first
+    assert ("caller-secret" in last) is sent
+
+
+def test_configured_proxy_is_refused(api, site, monkeypatch):
+    monkeypatch.setattr("src.proxy.PROXY_SERVER", "http://127.0.0.1:9")
+    result = call(api, site.base + "/echo")
+    assert result.status_code == 503 and "proxy" in result.json()["detail"]
+    assert not site.seen
 
 
 def test_unsolved_challenge_and_failed_solve(api, site):

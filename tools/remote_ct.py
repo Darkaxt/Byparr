@@ -12,7 +12,9 @@ import sys
 # ruff: noqa: INP001 - standalone operator script, not an import package
 
 
-def run(source: str) -> subprocess.CompletedProcess:
+def run(
+    source: str, *, capture: bool = False, timeout: float | None = None
+) -> subprocess.CompletedProcess:
     """Execute in the configured existing SSH/LXC route without changing it."""
     host = os.environ["BYPARR_PROXMOX_HOST"]
     ct_id = int(os.environ.get("BYPARR_CT_ID", "120"))
@@ -25,6 +27,8 @@ def run(source: str) -> subprocess.CompletedProcess:
         input=source,
         text=True,
         check=False,
+        capture_output=capture,
+        timeout=timeout,
     )
 
 

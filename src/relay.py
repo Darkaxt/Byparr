@@ -40,7 +40,7 @@ from src.http_policy import (
     header,
     parse_url,
 )
-from src.http_transport import HTTPAdmission, proxy_options
+from src.http_transport import HTTPAdmission
 from src.models import MAX_HEADER_BYTES, check_header
 from src.proxy import select_proxy
 from src.utils import TimeoutTimer, get_browser, remaining_ms
@@ -267,19 +267,22 @@ def create_session():
         allow_redirects=False,
         retry=0,
         impersonate=IMPERSONATE,
-        **proxy_options(select_proxy()),
     )
 
 
 def _load_cookies(session: AsyncSession, job: RelayRequest, target: ParsedURL) -> None:
-    """Scope the caller's cookies to its own target host."""
+    """Give the caller's cookies to its own target host, never to its subdomains."""
+    # Cookies.set() cannot say host-only: a domain includes the subdomains and an
+    # empty one matches whichever host is asked next.
+    from curl_cffi.requests.cookies import CurlMorsel  # noqa: PLC0415 - optional engine
+
     secure = target.origin[0] == "https"
     pairs = header(job.headers, "cookie").split(";")
     for pair in pairs[:MAX_COOKIE_PAIRS]:
         name, separator, value = pair.strip().partition("=")
         if separator and name and name != CLEARANCE:
-            domain = "" if name.startswith("__Host-") else target.origin[1]
-            session.cookies.set(name, value, domain=domain, secure=secure)
+            morsel = CurlMorsel(name, value, hostname=target.origin[1], secure=secure)
+            session.cookies.update_cookies_from_curl([morsel])
 
 
 def _hop_headers(
@@ -445,6 +448,11 @@ async def relay(
     if any(name.lower().startswith("x-proxy-") for name in request.headers):
         # A clearance is only valid for the exit address that solved it.
         raise HTTPException(HTTPStatus.UNPROCESSABLE_ENTITY, "Invalid headers")
+    if select_proxy() is not None:
+        # The proxy would resolve names itself, past the public-address check.
+        raise HTTPException(
+            HTTPStatus.SERVICE_UNAVAILABLE, "Relay is unavailable with a proxy"
+        )
     try:
         parse_url(job.url)
         result = await run_until_disconnect(exchange(job, stack), request)
