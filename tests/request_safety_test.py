@@ -1,9 +1,12 @@
 """Oversized, invalid and stuck requests must not harm the service or leak."""
 
 import asyncio
+import io
+import logging
 from http import HTTPStatus
 
 import pytest
+import uvicorn
 from fastapi import HTTPException
 from starlette.testclient import TestClient
 
@@ -86,6 +89,22 @@ def test_late_browser_error_is_reported_without_its_message(caplog):
     assert response.status_code == HTTPStatus.BAD_GATEWAY
     assert "Browser operation failed: Error at" in caplog.text
     assert "PRIVATE_MARKER" not in response.text + caplog.text
+
+
+def test_access_log_has_no_query():
+    """A caller's mistake must not put an address in the log."""
+    output = io.StringIO()
+    uvicorn.Config(app)  # sets up logging as at the real start
+    access = logging.getLogger("uvicorn.access")
+    handler = access.handlers[0]
+    original = handler.setStream(output)
+    try:
+        path = "/v1?url=PRIVATE_MARKER"
+        access.info('%s - "%s %s HTTP/%s" %d', "client:1", "GET", path, "1.1", 405)
+    finally:
+        handler.setStream(original)
+    assert "GET /v1 HTTP/1.1" in output.getvalue()
+    assert "PRIVATE_MARKER" not in output.getvalue()
 
 
 async def pdf(

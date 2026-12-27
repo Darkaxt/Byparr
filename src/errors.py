@@ -5,6 +5,7 @@ Validation errors quote the rejected input, and browser errors quote addresses.
 Either can hold credentials or one-time links.
 """
 
+import logging
 import traceback
 
 from fastapi import FastAPI, Request
@@ -36,7 +37,15 @@ async def browser_failure(_request: Request, error: Exception) -> JSONResponse:
     return JSONResponse({"detail": "Browser operation failed"}, status_code=502)
 
 
+def without_query(record: logging.LogRecord) -> bool:
+    """Keep the access log's path only; no endpoint has a query of its own."""
+    client, method, path, *rest = record.args
+    record.args = (client, method, path.partition("?")[0], *rest)
+    return True
+
+
 def install(app: FastAPI) -> None:
-    """Use these answers on every endpoint."""
+    """Use these answers on every endpoint and in the access log."""
+    logging.getLogger("uvicorn.access").addFilter(without_query)
     app.add_exception_handler(RequestValidationError, invalid_request)
     app.add_exception_handler(PlaywrightError, browser_failure)

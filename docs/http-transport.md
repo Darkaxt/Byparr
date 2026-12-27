@@ -41,7 +41,8 @@ configured proxy identity. HTTP does not inherit ambient proxy variables.
 
 ## Limits of every request
 
-- A request body over 8 MiB is refused with 413 while it arrives.
+- A request body over 8 MiB is refused with 413 while an endpoint reads
+  it, before parsing.
 - A 422 names the field and the problem, never the value.
 - A browser request without scripts ends 30 seconds after `maxTimeout` at the
   latest (408), also when the page's own script never yields. Queue time is extra.
