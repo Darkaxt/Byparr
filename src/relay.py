@@ -197,9 +197,11 @@ class Clearances:
 
     async def _run(self, url: str) -> None:
         clearance = await self._solver(url)
-        # A stale host-only entry would hide a new one for the whole domain.
-        self._sites.pop(parse_url(url).origin[1], None)
         self._sites[clearance.domain] = clearance
+        # Older entries with a narrower scope would hide the new one.
+        host = parse_url(url).origin[1]
+        while (found := self.find(host)) is not None and found is not clearance:
+            del self._sites[found.domain]
         self._sites.move_to_end(clearance.domain)
         while len(self._sites) > MAX_SITES:
             self._sites.popitem(last=False)

@@ -29,9 +29,12 @@ live() {
   for _ in $(seq 60); do curl -fs 127.0.0.1:8193/ready > /dev/null && break; sleep 0.5; done
   timeout 170 python3 tools/release/live.py --candidate
   result=$?
-  docker logs "$id" > candidate.log 2>&1
+  docker logs "$id" > candidate.log 2>&1 && [ -s candidate.log ] || { echo "FAILED log not readable"; result=1; }
   if grep -A 60 Traceback candidate.log | tail -n 60 | grep .; then echo "FAILED errors in the log"; result=1; fi
   if grep -ciE 'natomanga|webtoon|cf_clearance|postman' candidate.log; then echo "FAILED names or cookies in the log"; result=1; fi
+  # A candidate left running is a failure too; the trap covers interruptions.
+  trap - EXIT
+  docker stop "$id" > /dev/null || { echo "FAILED candidate still running"; result=1; }
   return $result
 }
 
@@ -55,5 +58,10 @@ for name in $expected; do
   echo "== $name: exit $status"
   if [ "$status" = 0 ]; then tail -n 12 "$name.out" | grep -E "passed|^ok|^PASS"; else tail -n 25 "$name.out"; failed=1; fi
 done
-if [ $failed = 0 ]; then echo "$revision $image" > QUALIFIED; echo "QUALIFIED $revision $image"; else echo "NOT QUALIFIED"; fi
-exit $failed
+if [ $failed = 0 ] && echo "$revision $image" > QUALIFIED && grep -qx "$revision $image" QUALIFIED; then
+  echo "QUALIFIED $revision $image"
+else
+  rm -f QUALIFIED
+  echo "NOT QUALIFIED"
+  exit 1
+fi

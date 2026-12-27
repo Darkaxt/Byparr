@@ -39,8 +39,10 @@ from src.usage import usage
 from src.utils import (
     BrowserDepClass,
     BrowserFactory,
+    BrowserWork,
     TimeoutTimer,
     browser_admission,
+    browser_work,
     get_browser,
     get_browser_factory,
     logger,
@@ -171,15 +173,16 @@ async def _browse(
     timer: Deadline | None = None,
 ) -> LinkResponse:
     """Run one request in its own browser and count it for its site."""
-    work = finished = None
+    work, finished = BrowserWork(), None
+    token = browser_work.set(work)
     try:
         async with browser() as dep:
-            work = dep.work
             response = await read_item(request, dep, http_request, timer=timer)
         # A deadline while closing still fails the request.
         finished = response
         return response
     finally:
+        browser_work.reset(token)
         usage.record(request, finished, work)
 
 
@@ -510,8 +513,8 @@ async def _settle_document(
         return True, None
     challenged = await challenge_present(dep.page)
     if challenged:
-        if dep.work is not None:
-            dep.work.challenged = True
+        if (work := browser_work.get()) is not None:
+            work.challenged = True
         await solve_challenge(dep.page, timer)
     if not request.has_scripts:
         await _wait_for_networkidle(dep, timer)

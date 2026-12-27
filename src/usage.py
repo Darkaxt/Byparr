@@ -56,13 +56,9 @@ class Usage:
         self,
         request: LinkRequest,
         response: LinkResponse | None,
-        work: BrowserWork | None,
+        work: BrowserWork,
     ) -> None:
-        """
-        Add one finished browser request; no response means it failed.
-
-        Without work it never got a page, so it counts no browser time.
-        """
+        """Add one finished browser request; no response means it failed."""
         try:
             host = urlsplit(request.url).hostname
         except ValueError:
@@ -75,10 +71,11 @@ class Usage:
         if len(self._sites) > MAX_HOSTS:
             self._unlisted.add(self._sites.popitem(last=False)[1])
             self._unlisted_sites += 1
-        started = work.admitted if work else now
+        # Refused or cancelled in the queue: it never held the browser.
+        started = now if work.admitted is None else work.admitted
         site.requests += 1
         site.seconds += now - started
-        site.challenged += bool(work and work.challenged)
+        site.challenged += work.challenged
         if response is None:
             site.failed += 1
             return

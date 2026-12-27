@@ -2,6 +2,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, NamedTuple, cast
@@ -54,16 +55,19 @@ def remaining_ms(timer: TimeoutTimer) -> float:
 
 @dataclass
 class BrowserWork:
-    """What one browser lease did, for the usage counters."""
+    """What one request's browser lease did, for the usage counters."""
 
-    admitted: float
+    admitted: float | None = None
     challenged: bool = False
+
+
+# Owned by the request, so a browser that never opens a page is timed too.
+browser_work: ContextVar[BrowserWork | None] = ContextVar("browser_work", default=None)
 
 
 class BrowserDepClass(NamedTuple):
     page: Page
     context: BrowserContext
-    work: BrowserWork | None = None
 
 
 # Keep the same proxy header contract for eager and deferred browser consumers.
@@ -109,7 +113,8 @@ async def get_browser(
     )
 
     async with browser_admission.transaction(http_request):
-        work = BrowserWork(admitted=time.monotonic())
+        if (work := browser_work.get()) is not None:
+            work.admitted = time.monotonic()
         # A deadline during close must not skip the driver and process cleanup.
         async with uninterrupted_exit(
             InvisiblePlaywright(
@@ -134,6 +139,6 @@ async def get_browser(
             )
             try:
                 page = await context.new_page()
-                yield BrowserDepClass(page, context, work)
+                yield BrowserDepClass(page, context)
             finally:
                 await context.close()

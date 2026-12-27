@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src import endpoints
+from src import endpoints, utils
 from src import usage as module
 from src.models import LinkRequest, LinkResponse, Solution
 from src.utils import BrowserDepClass, BrowserWork
@@ -68,7 +68,7 @@ def test_number_of_sites_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(module, "MAX_HOSTS", 2)
     usage = module.Usage()
     for host in ("a", "b", "a", "c"):
-        usage.record(LinkRequest(url=f"https://{host}.test/"), None, None)
+        usage.record(LinkRequest(url=f"https://{host}.test/"), None, BrowserWork())
     assert set(usage.report()["sites"]) == {"a.test", "c.test"}
     unlisted = usage.report()["unlisted"]
     assert (unlisted["sites"], unlisted["requests"], unlisted["failed"]) == (1, 1, 1)
@@ -86,7 +86,7 @@ async def test_only_a_completed_lease_counts_as_success(
 
     @asynccontextmanager
     async def browser() -> AsyncIterator[BrowserDepClass]:
-        yield BrowserDepClass(MagicMock(), MagicMock(), BrowserWork(0))
+        yield BrowserDepClass(MagicMock(), MagicMock())
         if closing:
             raise closing.pop()
 
@@ -96,3 +96,33 @@ async def test_only_a_completed_lease_counts_as_success(
     await endpoints.dispatch_item(request, browser)
     site = counted.report()["sites"]["a.test"]
     assert (site["requests"], site["failed"]) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_browser_that_never_opens_is_timed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Count the time from admission, not from the first page."""
+    counted, clock = module.Usage(), [100.0]
+    monkeypatch.setattr(endpoints, "usage", counted)
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+
+    class Broken:
+        def __init__(self, **_options: object) -> None:
+            """Accept the launch options."""
+
+        async def __aenter__(self) -> None:
+            clock[0] += 7
+            raise OSError
+
+        async def __aexit__(self, *_error: object) -> None:
+            """Never reached."""
+
+    monkeypatch.setattr(utils, "InvisiblePlaywright", Broken)
+    with pytest.raises(OSError):  # noqa: PT011 - raised without a message
+        await endpoints.dispatch_item(
+            LinkRequest(url="https://a.test/"), asynccontextmanager(utils.get_browser)
+        )
+    site = counted.report()["sites"]["a.test"]
+    assert (site["requests"], site["failed"], site["seconds"]) == (1, 1, 7)
+    assert utils.browser_work.get() is None

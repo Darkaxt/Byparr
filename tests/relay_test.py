@@ -404,7 +404,9 @@ async def test_clearance_scope_and_bound(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_host_only_clearance_stays_on_its_host():
-    scopes = iter(["a.test", ".a.test", "a.test", "sub.a.test"])
+    scopes = iter(
+        ["a.test", ".a.test", "a.test", "sub.a.test", ".sub.a.test", ".a.test"]
+    )
 
     async def solver(_url):
         return relay.Clearance(next(scopes), "v", AGENT)
@@ -418,12 +420,18 @@ async def test_host_only_clearance_stays_on_its_host():
     await store.refresh(target, Deadline(5))
     assert store.find("a.test").domain == "a.test"
     assert store.find("sub.a.test").domain == ".a.test"
-    await store.refresh(parse_url("https://sub.a.test/"), Deadline(5))
+    child = parse_url("https://sub.a.test/")
+    await store.refresh(child, Deadline(5))
     assert store.find("sub.a.test").domain == "sub.a.test"
+    await store.refresh(child, Deadline(5))
+    assert store.find("sub.a.test").domain == ".sub.a.test"
+    await store.refresh(child, Deadline(5))
+    assert store.find("sub.a.test").domain == ".a.test"
+    assert store.find("a.test").domain == "a.test", "another host keeps its own"
 
 
 def test_a_renewed_clearance_replaces_the_old_one(api, site):
-    """The site renews under a wider scope: only the new value may be sent."""
+    """Send only the new value, never both."""
     assert call(api, site.base + "/cf/page").status_code == 200
     site.accepted = "expired"
     assert call(api, site.base + "/cf/page").status_code == 200
