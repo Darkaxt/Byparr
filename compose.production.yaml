@@ -1,6 +1,6 @@
 services:
   byparr:
-    image: sha256:f5a21fbb6205db340991d178135322568349e967e2350333c7fdf9dee1377661
+    image: sha256:d0f01a8427d181d75b67a9a2c18d476c8ce335197d50af6bfbdcc28b5e6822c9
     container_name: byparr
     restart: unless-stopped
     cpus: 1.0
@@ -17,7 +17,7 @@ services:
       PORT: 8191
       HOME: /tmp
       LOG_LEVEL: INFO
-      VERSION: custom-post-relay-a49e575
+      VERSION: custom-post-relay-7a9756e
       TZ: Europe/Berlin
       BYPARR_EPUB_ORIGIN: ${BYPARR_EPUB_ORIGIN:-}
     ports: ["127.0.0.1:8191:8191"]
@@ -39,7 +39,7 @@ services:
       driver: json-file
       options: {max-size: "5m", max-file: "2"}
     labels:
-      io.darkaxt.byparr.source: "git:a49e575"
+      io.darkaxt.byparr.source: "git:7a9756e"
 networks:
   lidarr-stack_default:
     external: true

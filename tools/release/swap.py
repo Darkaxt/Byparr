@@ -85,8 +85,7 @@ def replace(text):
 
 def start(image):
     # A request can still arrive after the idle check. The stopping service takes
-    # no new ones and gets six minutes for those it has. Normally that is seconds;
-    # only a client that asked for a longer maxTimeout can still be cut off.
+    # no new ones and gets six minutes for those it has. Normally that is seconds.
     docker(
         *("compose", "-f", str(ACTIVE), "up", "-d", "--pull", "never"),
         *("--timeout", "360"),
