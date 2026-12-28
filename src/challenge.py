@@ -7,6 +7,7 @@ from playwright.async_api import FloatRect, Page
 
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
+from src.http_policy import browser_notice
 from src.utils import TimeoutTimer, logger, remaining_ms
 
 # Background scripts also occur on successfully loaded Cloudflare-protected pages.
@@ -23,11 +24,13 @@ __all__ = [
     "challenge_present",
     "edgeone_verification_present",
     "javascript_redirect_present",
+    "outlast_notice",
     "solve_challenge",
     "solve_edgeone",
 ]
 
 POLL_INTERVAL = 0.25
+NOTICE_SECONDS = 20
 CLICK_SETTLE = 1.5
 CLICK_COOLDOWN = 4
 PROBE_INTERVAL = 0.5
@@ -71,6 +74,28 @@ async def javascript_redirect_present(page: Page) -> bool:
             for marker in ("__tst_status", "EO_Bot_Ssid", "setTimeout", "location")
         ):
             return True
+    return False
+
+
+async def outlast_notice(page: Page, html: str, limit: float) -> bool:
+    """
+    Let a page finish its own browser check or a reload that is under way.
+
+    During a reload Firefox has no document for a moment: the text is empty while
+    the old load states still hold. Report whether another document came, which
+    needs reading. What stays is left for the caller to refuse.
+    """
+    if html and not browser_notice(html):
+        return False
+    logger.info("Browser check or reload; waiting for the page")
+    with suppress(TimeoutError):
+        async with asyncio.timeout(min(limit, NOTICE_SECONDS)):
+            while True:
+                await sleep(POLL_INTERVAL)
+                with suppress(PlaywrightError):  # the reload is under way
+                    html = await page.content()
+                    if html and not browser_notice(html):
+                        return True
     return False
 
 

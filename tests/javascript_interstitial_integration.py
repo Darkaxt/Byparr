@@ -4,12 +4,14 @@ import asyncio
 import contextlib
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fastapi import HTTPException
 
 from src.endpoints import read_item
 from src.models import LinkRequest
+from src.owui import load_urls
 from src.utils import browser_admission, get_browser
 
 # Standalone real-browser fixture, following existing wire-test conventions.
@@ -56,7 +58,26 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply("", 204)
             return
         records.append(("GET", self.path))
-        if self.path.startswith("/edgeone/"):
+        if self.path.startswith("/notice/"):
+            # Longer than network idle, like the observed target.
+            if "passed=yes" in self.headers.get("Cookie", ""):
+                # Arriving in parts: the browser commits it before it is complete.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                for part in ("<title>Final</title>", "<body><p>passed ", "the check</p>"):
+                    self.wfile.write((part + " " * 5000).encode())
+                    self.wfile.flush()
+                    time.sleep(0.5)
+            else:
+                self.reply(
+                    """<title>Checking your browser ...</title><body>
+                    <p>Wait a moment, checking your browser ...</p><script>
+                    setTimeout(()=>{document.cookie='passed=yes; path='+location.pathname;
+                    location.reload();},+location.pathname.split('/')[2]);</script></body>""",
+                    503,
+                )
+        elif self.path.startswith("/edgeone/"):
             code = self.path.rsplit("/", 1)[1]
             self.reply(self.edgeone(code))
         elif self.path.startswith("/widget/"):
@@ -154,6 +175,17 @@ async def verify():
     assert result.solution.headers["x-final-document"] == "yes"
     assert "requested-package" in result.solution.response
     print("PASS same-URL reload waits for the new document", flush=True)
+
+    # Reloads before, around and well after network idle.
+    for delay in (100, 550, 700, 1500):
+        result = await operation(f"/notice/{delay}")
+        assert result.solution.status == 200, result
+        assert "passed" in result.solution.response, result
+        assert "the check" in result.solution.response, result
+    async with contextlib.asynccontextmanager(get_browser)() as dep:
+        (loaded,) = await load_urls([BASE + "/notice/600/batch"], dep.page)
+    assert loaded.page_content.split() == ["passed", "the", "check"], loaded
+    print("PASS page is read after its own browser check, also by /load", flush=True)
 
     for code in (200, 503):
         result = await operation(f"/edgeone/{code}")

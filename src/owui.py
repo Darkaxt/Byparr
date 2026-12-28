@@ -13,6 +13,7 @@ from playwright.async_api import Page
 from pydantic import BaseModel, Field
 
 from src.admission import run_until_disconnect
+from src.challenge import NOTICE_SECONDS, outlast_notice
 from src.consts import OWUI_API_KEY
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.errors import describe
@@ -54,6 +55,13 @@ async def _extract_content(page: Page) -> str:
     return "\n".join(line.strip() for line in result.splitlines() if line.strip())
 
 
+async def _settle(page: Page) -> None:
+    """Wait for the document and, if it ever calms down, its network."""
+    await page.wait_for_load_state("domcontentloaded", timeout=30_000)
+    with contextlib.suppress(PlaywrightTimeoutError):
+        await page.wait_for_load_state("networkidle", timeout=15_000)
+
+
 async def _load(url: str, page: Page) -> str:
     """Return one page's text."""
     if not url.lower().startswith(("http://", "https://")):
@@ -61,9 +69,9 @@ async def _load(url: str, page: Page) -> str:
         message = "Only web addresses can be loaded"
         raise ValueError(message)
     await page.goto(url, timeout=60_000)
-    await page.wait_for_load_state("domcontentloaded", timeout=30_000)
-    with contextlib.suppress(PlaywrightTimeoutError):
-        await page.wait_for_load_state("networkidle", timeout=15_000)
+    await _settle(page)
+    if await outlast_notice(page, await page.content(), NOTICE_SECONDS):
+        await _settle(page)
     return await _extract_content(page)
 
 

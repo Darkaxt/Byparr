@@ -16,6 +16,7 @@ from src.challenge import (
     challenge_present,
     edgeone_verification_present,
     javascript_redirect_present,
+    outlast_notice,
     solve_challenge,
     solve_edgeone,
 )
@@ -54,6 +55,8 @@ warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 # After maxTimeout, to read the settled page or fetch its PDF.
 FINISH_SECONDS = 30
+# For the browser to report a navigation that broke a page call.
+COMMIT_SECONDS = 2
 
 router = APIRouter()
 router.post("/v1/epub")(deliver)
@@ -508,6 +511,10 @@ async def _navigate_and_solve(
                     dep, request, timer, committed
                 )
             except PlaywrightError:
+                # A page call can break just before its reload is reported.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(min(timer.remaining(), COMMIT_SECONDS)):
+                        await committed.wait()
                 if not committed.is_set():
                     raise
                 continue
@@ -547,6 +554,8 @@ async def _settle_document(
     ):
         return challenged, None
     page_html = await dep.page.content()
+    if await outlast_notice(dep.page, page_html, timer.remaining()):
+        return True, None
     return challenged, None if committed.is_set() else page_html
 
 

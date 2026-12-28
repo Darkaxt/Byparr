@@ -1,5 +1,6 @@
 """A document snapshot is not proof of a successful file transfer."""
 
+import asyncio
 from http import HTTPStatus
 
 import pytest
@@ -8,10 +9,12 @@ from src.engine import Error as PlaywrightError
 from starlette.testclient import TestClient
 
 from main import app
+from src import challenge, owui
 from src.endpoints import read_item
 from src.models import LinkRequest
 from src.utils import get_browser_factory
 from tests.main_test import fake_dep
+from tests.owui_test import fake_dep as batch_dep
 from tests.post_test import lease_for
 
 
@@ -25,8 +28,9 @@ from tests.post_test import lease_for
         "<p>Wait a moment,</p><p>checking your browser ...</p>",
     ],
 )
-def test_browser_check_is_not_success_or_a_reason_to_replay(notice):
+def test_browser_check_is_not_success_or_a_reason_to_replay(notice, monkeypatch):
     """An unresolved 200 notice must not trigger another submission."""
+    monkeypatch.setattr(challenge, "NOTICE_SECONDS", 0.3)
     dep = fake_dep()
     dep.page.content.return_value = (
         "<html><head><title>Please wait</title></head><body><script>noise()</script>"
@@ -82,8 +86,85 @@ def test_navigation_error_does_not_disclose_a_temporary_link(caplog):
     app.dependency_overrides[get_browser_factory] = lambda: lease_for(dep)
     try:
         with TestClient(app) as client:
-            result = client.post("/v1", json={"url": dep.page.url + "?grant=PRIVATE_MARKER"})
+            result = client.post(
+                "/v1", json={"url": dep.page.url + "?grant=PRIVATE_MARKER"}
+            )
     finally:
         del app.dependency_overrides[get_browser_factory]
     assert result.status_code == HTTPStatus.BAD_GATEWAY
     assert "PRIVATE_MARKER" not in result.text + caplog.text
+
+
+NOTICE = "<body>Wait a moment, checking your browser ...</body>"
+REAL = "<body><p>The real page</p></body>"
+
+
+@pytest.mark.asyncio
+async def test_page_that_passes_its_own_check_is_read_afterwards():
+    """The notice goes away by itself; nothing is submitted again."""
+    dep = fake_dep()
+    # The reload can also break the page call in between.
+    broken = PlaywrightError("context destroyed")
+    answers = [NOTICE, NOTICE, broken, "", REAL, REAL, REAL]
+    dep.page.content.side_effect = answers
+    result = await read_item(LinkRequest(url=dep.page.url), dep)
+    assert result.solution.response == REAL
+    dep.page.goto.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrives", [True, False])
+async def test_missing_document_during_a_reload_is_not_a_page(arrives, monkeypatch):
+    """Firefox has no document for a moment, but still reports it as loaded."""
+    monkeypatch.setattr(challenge, "NOTICE_SECONDS", 1)
+    dep, reads = fake_dep(), []
+
+    async def content():
+        reads.append(1)
+        return REAL if arrives and len(reads) > 1 else ""
+
+    dep.page.content.side_effect = content
+    job = read_item(LinkRequest(url=dep.page.url), dep)
+    if arrives:
+        assert (await job).solution.response == REAL
+    else:
+        with pytest.raises(HTTPException) as error:
+            await job
+        assert error.value.status_code == HTTPStatus.BAD_GATEWAY
+
+
+@pytest.mark.asyncio
+async def test_batch_reads_the_page_after_its_own_check():
+    """/load must not return the notice as the text of the page."""
+    dep = batch_dep()
+    article = dep.page.content.return_value
+    dep.page.content.side_effect = [NOTICE, NOTICE, "", article, article]
+    (result,) = await owui.load_urls(["https://example.test"], dep.page)
+    assert "main article body" in result.page_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reloads", [True, False])
+async def test_page_call_broken_by_a_reload_is_followed(reloads):
+    """The browser reports the navigation only after the failed call."""
+    dep, handlers, broken = fake_dep(), {}, []
+    dep.page.on.side_effect = handlers.__setitem__
+
+    async def content():
+        if broken:
+            return REAL
+        broken.append(1)
+        if reloads:
+            report = handlers["framenavigated"]
+            asyncio.get_running_loop().call_later(0.1, report, dep.page.main_frame)
+        message = "Execution context was destroyed"
+        raise PlaywrightError(message)
+
+    dep.page.content.side_effect = content
+    job = read_item(LinkRequest(url=dep.page.url), dep)
+    if reloads:
+        assert (await job).solution.response == REAL
+    else:
+        with pytest.raises(HTTPException) as error:
+            await job
+        assert error.value.status_code == HTTPStatus.BAD_GATEWAY

@@ -55,7 +55,10 @@ async def build_response_content(
         if page_html is not None and not challenge_detected
         else await page.content()
     )
-    if mime == "text/html" and browser_notice(response_content):
+    # An empty text is a reload that never finished, not a page.
+    if mime == "text/html" and (
+        not response_content or browser_notice(response_content)
+    ):
         raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unresolved browser check")
     return content_type, response_content
 

@@ -46,6 +46,10 @@ configured proxy identity. HTTP does not inherit ambient proxy variables.
 - A 422 names the field and the problem, never the value.
 - A browser request without scripts ends 30 seconds after `maxTimeout` at the
   latest (408), also when the page's own script never yields. Queue time is extra.
+- A page that shows "checking your browser" and reloads by itself gets up to 20
+  seconds for that, within `maxTimeout`. If the notice stays or the
+  reload brings no document, the answer is 502.
+  A POST that met such a page is a 409 like after any challenge.
 - A PDF is returned only with a PDF signature, otherwise the answer is a 502. The
   browser fetches a shown PDF again for its bytes; another status than the page
   had or more than 64 MiB is a 502 too.
