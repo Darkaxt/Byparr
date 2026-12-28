@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 
 from src.admission import run_until_disconnect, wait_for_disconnect
 from src.challenge import (
+    answered_by_check,
     challenge_present,
     edgeone_verification_present,
     javascript_redirect_present,
@@ -522,8 +523,12 @@ async def _navigate_and_solve(
                     raise
                 continue
             challenged |= detected
-            if page_html is not None:
-                return challenged, page_html, page_request
+            if page_html is None:
+                continue
+            # A check can move on unseen; the page it leaves is no answer to a POST.
+            if request.cmd == "request.post" and not challenged and page_request:
+                challenged = await answered_by_check(page_request, timer)
+            return challenged, page_html, page_request
     finally:
         dep.page.remove_listener("framenavigated", document_committed)
 

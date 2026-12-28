@@ -3,7 +3,7 @@ import time
 from asyncio import sleep
 from contextlib import suppress
 
-from playwright.async_api import FloatRect, Page
+from playwright.async_api import FloatRect, Page, Response
 
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
@@ -21,6 +21,7 @@ CF_INTERSTITIAL_INDICATORS_SELECTORS = [
 
 __all__ = [
     "CF_INTERSTITIAL_INDICATORS_SELECTORS",
+    "answered_by_check",
     "challenge_present",
     "edgeone_verification_present",
     "javascript_redirect_present",
@@ -36,6 +37,9 @@ CLICK_SETTLE = 1.5
 CLICK_COOLDOWN = 4
 PROBE_INTERVAL = 0.5
 TOKEN_READ_TIMEOUT = 1000
+SCRIPT_READ_TIMEOUT = 5000
+REDIRECT_MARKERS = ("__tst_status", "EO_Bot_Ssid", "setTimeout", "location")
+EDGEONE_MARKERS = ("Security Verification", "Protected by Tencent Cloud EdgeOne")
 BOX_READ_TIMEOUT = 1000
 CHECKBOX_INSET = 25
 TURNSTILE_INPUT = 'input[name="cf-turnstile-response"]'
@@ -69,13 +73,29 @@ async def javascript_redirect_present(page: Page) -> bool:
     # :has-text deliberately excludes script-node contents in Playwright.
     scripts = page.locator("script:not([src])")
     for index in range(await scripts.count()):
-        source = await scripts.nth(index).text_content() or ""
-        if all(
-            marker in source
-            for marker in ("__tst_status", "EO_Bot_Ssid", "setTimeout", "location")
-        ):
+        try:
+            source = await scripts.nth(index).text_content(timeout=SCRIPT_READ_TIMEOUT)
+        except PlaywrightTimeoutError:
+            continue  # gone, with its document or by itself
+        if all(marker in (source or "") for marker in REDIRECT_MARKERS):
             return True
     return False
+
+
+async def answered_by_check(response: Response, timer: TimeoutTimer) -> bool:
+    """Recognize a check that moved on by itself before the page was inspected."""
+    if "html" not in response.headers.get("content-type", "text/html"):
+        return False
+    try:
+        async with asyncio.timeout(timer.remaining()):
+            html = await response.text()
+    except (PlaywrightError, TimeoutError, UnicodeDecodeError) as error:
+        logger.warning("Could not reread the answer: %s", type(error).__name__)
+        return False
+    return browser_notice(html) or any(
+        all(marker in html for marker in markers)
+        for markers in (REDIRECT_MARKERS, EDGEONE_MARKERS)
+    )
 
 
 def unresolved(html: str) -> bool:

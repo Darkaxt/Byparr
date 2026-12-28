@@ -206,3 +206,32 @@ async def test_explicit_replay_is_limited_to_one():
         )
     assert error.value.status_code == HTTPStatus.CONFLICT
     assert dep.page.goto.await_count == 2  # noqa: PLR2004 - one original plus one replay
+
+
+PASSED_CHECKS = [
+    "<script>'__tst_status' 'EO_Bot_Ssid' setTimeout(() => location.reload())</script>",
+    "<title>Checking</title><p>Wait a moment, checking your browser ...</p>",
+    "<title>Security Verification</title>Protected by Tencent Cloud EdgeOne",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check", PASSED_CHECKS)
+@pytest.mark.parametrize("replay", [False, True])
+async def test_check_that_moved_on_unseen_is_no_answer_to_a_post(check, replay):
+    """The page a check leaves behind must not pass for the POST's own answer."""
+    dep = dependency()
+    dep.page.goto.return_value.text = AsyncMock(side_effect=[check, "accepted"])
+    request = LinkRequest(
+        url="https://example.test/post",
+        cmd="request.post",
+        postData="x=y",
+        replayPostOnChallenge=replay,
+    )
+    if replay:
+        await read_item(request, dep)
+    else:
+        with pytest.raises(HTTPException) as error:
+            await read_item(request, dep)
+        assert error.value.status_code == HTTPStatus.CONFLICT
+    assert dep.page.goto.await_count == 1 + replay

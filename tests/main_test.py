@@ -159,6 +159,7 @@ def fake_dep(
         status=HTTPStatus.OK,
         headers={"content-type": "text/html"},
         request=MagicMock(headers={"user-agent": user_agent} if user_agent else {}),
+        text=AsyncMock(return_value="<html><title>Login</title></html>"),
     )
     page.title.return_value = "Login"
     page.content.return_value = "<html><title>Login</title></html>"

@@ -370,7 +370,9 @@ class _NoticeText(HTMLParser):
         self.parts: list[str] = []
         self.hidden = 0
 
-    _hidden_tags = frozenset({"head", "script", "style", "noscript", "template"})
+    _hidden_tags = frozenset(
+        {"head", "title", "script", "style", "noscript", "template"}
+    )
 
     _breaks = frozenset(
         {
