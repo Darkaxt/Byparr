@@ -2,6 +2,7 @@
 
 import asyncio
 from http import HTTPStatus
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -173,6 +174,7 @@ async def test_known_page_error_beats_a_short_deadline(scripted):
     """Waiting for a reload must not turn a 502 into a 408."""
     dep = fake_dep()
     dep.page.title.side_effect = PlaywrightError("broken page")
+    dep.context.on = dep.context.remove_listener = MagicMock()
     script = {"script": "() => 1"} if scripted else {}
     request = LinkRequest(url=dep.page.url, maxTimeout=1000, **script)
     with pytest.raises(HTTPException) as error:
@@ -181,8 +183,10 @@ async def test_known_page_error_beats_a_short_deadline(scripted):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reloads", [True, False])
-async def test_page_call_broken_by_a_reload_is_followed(reloads):
+@pytest.mark.parametrize(
+    ("reloads", "after", "budget"), [(True, 0.1, 60), (True, 1.3, 2), (False, 0, 60)]
+)
+async def test_page_call_broken_by_a_reload_is_followed(reloads, after, budget):
     """The browser reports the navigation only after the failed call."""
     dep, handlers, broken = fake_dep(), {}, []
     dep.page.on.side_effect = handlers.__setitem__
@@ -193,12 +197,12 @@ async def test_page_call_broken_by_a_reload_is_followed(reloads):
         broken.append(1)
         if reloads:
             report = handlers["framenavigated"]
-            asyncio.get_running_loop().call_later(0.1, report, dep.page.main_frame)
+            asyncio.get_running_loop().call_later(after, report, dep.page.main_frame)
         message = "Execution context was destroyed"
         raise PlaywrightError(message)
 
     dep.page.content.side_effect = content
-    job = read_item(LinkRequest(url=dep.page.url), dep)
+    job = read_item(LinkRequest(url=dep.page.url, maxTimeout=budget), dep)
     if reloads:
         assert (await job).solution.response == REAL
     else:

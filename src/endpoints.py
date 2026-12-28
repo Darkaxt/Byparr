@@ -57,6 +57,7 @@ warnings.filterwarnings("ignore", category=SyntaxWarning)
 FINISH_SECONDS = 30
 # For the browser to report a navigation that broke a page call.
 COMMIT_SECONDS = 2
+REPORT_SECONDS = 0.25
 
 router = APIRouter()
 router.post("/v1/epub")(deliver)
@@ -513,7 +514,7 @@ async def _navigate_and_solve(
             except PlaywrightError:
                 # A page call can break just before its reload is reported.
                 # Without one, leave time to report the error itself.
-                grace = min(timer.remaining() / 2, COMMIT_SECONDS)
+                grace = min(timer.remaining() - REPORT_SECONDS, COMMIT_SECONDS)
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(grace):
                         await committed.wait()
