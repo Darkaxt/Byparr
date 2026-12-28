@@ -10,6 +10,7 @@ from typing import Annotated
 import trafilatura
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from playwright.async_api import Frame, Page
+from playwright.async_api import Request as PageRequest
 from pydantic import BaseModel, Field
 
 from src.admission import run_until_disconnect
@@ -58,15 +59,24 @@ async def _extract_content(page: Page, html: str) -> str:
 
 
 async def _settle(page: Page) -> str:
-    """Read the document once it and, if it ever calms down, its network are ready."""
-    moved = asyncio.Event()
+    """
+    Read the document once it and, if it ever calms down, its network are ready.
+
+    A page that keeps loading other documents gives "", which is unresolved.
+    """
+    moved, reloaded = asyncio.Event(), asyncio.Event()
 
     def navigated(frame: Frame) -> None:
         if frame == page.main_frame:
             moved.set()
 
-    html = ""
+    def requested(request: PageRequest) -> None:
+        # Unlike a mere change of address, which is reported as navigation too.
+        if request.is_navigation_request() and request.frame == page.main_frame:
+            reloaded.set()
+
     page.on("framenavigated", navigated)
+    page.on("request", requested)
     try:
         for _ in range(SETTLE_ATTEMPTS):
             moved.clear()
@@ -78,11 +88,12 @@ async def _settle(page: Page) -> str:
             except PlaywrightError:
                 html = ""  # broken by a reload: unresolved until the next one comes
             if not moved.is_set():
-                break
+                return html
             # What was read may be the first part of the next document.
+        return "" if reloaded.is_set() else html
     finally:
         page.remove_listener("framenavigated", navigated)
-    return html
+        page.remove_listener("request", requested)
 
 
 async def _load(url: str, page: Page) -> str:

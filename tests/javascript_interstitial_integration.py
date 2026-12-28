@@ -77,6 +77,9 @@ class Fixture(BaseHTTPRequestHandler):
                     location.reload();},+location.pathname.split('/')[2]);</script></body>""",
                     503,
                 )
+        elif self.path == "/address":
+            self.reply("""<title>Address</title><body><p>steady text</p><script>let n=0;
+            setInterval(()=>history.replaceState(null,'','/address?'+n++),20);</script>""")
         elif self.path.startswith("/edgeone/"):
             code = self.path.rsplit("/", 1)[1]
             self.reply(self.edgeone(code))
@@ -183,8 +186,12 @@ async def verify():
         assert "passed" in result.solution.response, result
         assert "the check" in result.solution.response, result
     async with contextlib.asynccontextmanager(get_browser)() as dep:
-        (loaded,) = await load_urls([BASE + "/notice/600/batch"], dep.page)
+        loaded, steady = await load_urls(
+            [BASE + "/notice/600/batch", BASE + "/address"], dep.page
+        )
     assert loaded.page_content.split() == ["passed", "the", "check"], loaded
+    # Reported as navigation again and again, yet the same document.
+    assert steady.page_content == "steady text", steady
     print("PASS page is read after its own browser check, also by /load", flush=True)
 
     for code in (200, 503):

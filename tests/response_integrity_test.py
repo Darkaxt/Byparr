@@ -2,7 +2,7 @@
 
 import asyncio
 from http import HTTPStatus
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -146,24 +146,39 @@ async def test_batch_reads_the_page_after_its_own_check(first):
 
 
 @pytest.mark.asyncio
-async def test_batch_reads_again_when_another_document_came():
-    """A reload just before the read shows only the first part of the new page."""
+@pytest.mark.parametrize(
+    ("moves", "document", "expected"),
+    [(1, True, "main article body"), (99, True, ""), (99, False, "first part")],
+)
+async def test_batch_returns_no_part_of_a_changing_page(
+    moves, document, expected, monkeypatch
+):
+    """A reload before the read shows a part; a mere address change does not."""
+    monkeypatch.setattr(challenge, "NOTICE_SECONDS", 0.3)
     dep = batch_dep()
     page, article = dep.page, dep.page.content.return_value
-    listeners = []
-    page.on = lambda _event, listener: listeners.append(listener)
-    page.remove_listener = lambda _event, listener: listeners.remove(listener)
-    parts = ["<p>first part</p>", article]
+    listeners = {}
+    page.on = listeners.__setitem__
+    page.remove_listener = lambda event, _listener: listeners.pop(event)
+    request = MagicMock(frame=page.main_frame)
+    request.is_navigation_request.return_value = document
+    reads = 0
 
     async def content():
-        if len(parts) > 1:
-            listeners[0](page.main_frame)
-        return parts.pop(0)
+        nonlocal reads
+        reads += 1
+        if reads > moves:
+            return article
+        if listeners:
+            listeners["request"](request)
+            listeners["framenavigated"](page.main_frame)
+        return "<p>first part</p>"
 
     page.content = content
+    page.locator.return_value.inner_text = AsyncMock(return_value="first part")
     (result,) = await owui.load_urls(["https://example.test"], page)
-    assert "main article body" in result.page_content
-    assert not parts
+    assert expected in result.page_content
+    assert bool(result.page_content) is bool(expected)
     assert not listeners
 
 
