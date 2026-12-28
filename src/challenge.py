@@ -4,6 +4,7 @@ from asyncio import sleep
 from contextlib import suppress
 
 from playwright.async_api import FloatRect, Page, Response
+from trafilatura import load_html
 
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
@@ -39,7 +40,8 @@ PROBE_INTERVAL = 0.5
 TOKEN_READ_TIMEOUT = 1000
 SCRIPT_READ_TIMEOUT = 5000
 REDIRECT_MARKERS = ("__tst_status", "EO_Bot_Ssid", "setTimeout", "location")
-EDGEONE_MARKERS = ("Security Verification", "Protected by Tencent Cloud EdgeOne")
+EDGEONE_TITLE = "Security Verification"
+EDGEONE_TEXT = "Protected by Tencent Cloud EdgeOne"
 BOX_READ_TIMEOUT = 1000
 CHECKBOX_INSET = 25
 TURNSTILE_INPUT = 'input[name="cf-turnstile-response"]'
@@ -82,8 +84,34 @@ async def javascript_redirect_present(page: Page) -> bool:
     return False
 
 
+def is_check(html: str) -> bool:
+    """Tell from its source what the page probes tell from a shown document."""
+    if browser_notice(html):
+        return True
+    tree = load_html(html)
+    if tree is None:
+        return False
+    body = tree.find(".//body")
+    if body is None or (not len(body) and not (body.text or "").strip()):
+        return any(
+            all(marker in (script.text or "") for marker in REDIRECT_MARKERS)
+            for script in tree.iterfind(".//script")
+            if script.get("src") is None
+        )
+    return (
+        (tree.findtext(".//title") or "").strip() == EDGEONE_TITLE
+        and tree.find(".//*[@id='captcha']") is not None
+        and EDGEONE_TEXT in " ".join(" ".join(body.itertext()).split())
+    )
+
+
 async def answered_by_check(response: Response, timer: TimeoutTimer) -> bool:
-    """Recognize a check that moved on by itself before the page was inspected."""
+    """
+    Recognize a check whose document was replaced before it was inspected.
+
+    Only for an answer that another document followed: a page still shown is
+    judged by the page probes.
+    """
     if "html" not in response.headers.get("content-type", "text/html"):
         return False
     try:
@@ -92,10 +120,8 @@ async def answered_by_check(response: Response, timer: TimeoutTimer) -> bool:
     except (PlaywrightError, TimeoutError, UnicodeDecodeError) as error:
         logger.warning("Could not reread the answer: %s", type(error).__name__)
         return False
-    return browser_notice(html) or any(
-        all(marker in html for marker in markers)
-        for markers in (REDIRECT_MARKERS, EDGEONE_MARKERS)
-    )
+    # Parsing a large page would block every other request.
+    return await asyncio.to_thread(is_check, html)
 
 
 def unresolved(html: str) -> bool:
@@ -130,12 +156,12 @@ async def outlast_notice(page: Page, html: str, limit: float) -> bool:
 
 async def edgeone_verification_present(page: Page) -> bool:
     """Recognize the observed verification document, including its loading state."""
-    if await page.title() != "Security Verification":
+    if await page.title() != EDGEONE_TITLE:
         return False
     if await page.locator("#captcha").count() == 0:
         return False
     text = await page.locator("body").text_content() or ""
-    return "Protected by Tencent Cloud EdgeOne" in " ".join(text.split())
+    return EDGEONE_TEXT in " ".join(text.split())
 
 
 async def solve_edgeone(

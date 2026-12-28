@@ -403,6 +403,20 @@ async def _submit_navigation(
     navigation_responses: list[Response],
 ) -> tuple[bool, str | None, object]:
     """Perform preflight and at most one explicitly authorized POST replay."""
+
+    async def submit() -> tuple[bool, str | None, object]:
+        challenged, html, answer = await _navigate_and_solve(dep, request, timer)
+        if (
+            request.cmd == "request.post"
+            and not challenged
+            and answer
+            and navigation_responses
+            and navigation_responses[-1] is not answer
+        ):
+            # A check can move on unseen; the page it leads to is not the answer.
+            challenged = await answered_by_check(answer, timer)
+        return challenged, html, answer
+
     if request.preflight_url:
         preflight = LinkRequest(
             url=request.preflight_url,
@@ -413,7 +427,7 @@ async def _submit_navigation(
         await _navigate_and_solve(dep, preflight, timer)
         navigation_responses.clear()
     await setup_routes(request, dep)
-    result = await _navigate_and_solve(dep, request, timer)
+    result = await submit()
     if request.cmd != "request.post" or not result[0]:
         return result
     if not request.replay_post_on_challenge:
@@ -423,7 +437,7 @@ async def _submit_navigation(
         )
     navigation_responses.clear()
     await setup_routes(request, dep)
-    result = await _navigate_and_solve(dep, request, timer)
+    result = await submit()
     if result[0]:
         raise HTTPException(
             status_code=409,
@@ -523,12 +537,8 @@ async def _navigate_and_solve(
                     raise
                 continue
             challenged |= detected
-            if page_html is None:
-                continue
-            # A check can move on unseen; the page it leaves is no answer to a POST.
-            if request.cmd == "request.post" and not challenged and page_request:
-                challenged = await answered_by_check(page_request, timer)
-            return challenged, page_html, page_request
+            if page_html is not None:
+                return challenged, page_html, page_request
     finally:
         dep.page.remove_listener("framenavigated", document_committed)
 
