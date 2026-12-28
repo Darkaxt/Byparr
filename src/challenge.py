@@ -27,6 +27,7 @@ __all__ = [
     "outlast_notice",
     "solve_challenge",
     "solve_edgeone",
+    "unresolved",
 ]
 
 POLL_INTERVAL = 0.25
@@ -77,15 +78,24 @@ async def javascript_redirect_present(page: Page) -> bool:
     return False
 
 
-async def outlast_notice(page: Page, html: str, limit: float) -> bool:
+def unresolved(html: str) -> bool:
     """
-    Let a page finish its own browser check or a reload that is under way.
+    Recognize a page's own browser check, or a reload that is under way.
 
     During a reload Firefox has no document for a moment: the text is empty while
-    the old load states still hold. Report whether another document came, which
-    needs reading. What stays is left for the caller to refuse.
+    the old load states still hold.
     """
-    if html and not browser_notice(html):
+    return not html or browser_notice(html)
+
+
+async def outlast_notice(page: Page, html: str, limit: float) -> bool:
+    """
+    Let an unresolved page finish by itself.
+
+    Report whether another document came, which needs reading. What stays is left
+    for the caller to refuse.
+    """
+    if not unresolved(html):
         return False
     logger.info("Browser check or reload; waiting for the page")
     with suppress(TimeoutError):
@@ -93,8 +103,7 @@ async def outlast_notice(page: Page, html: str, limit: float) -> bool:
             while True:
                 await sleep(POLL_INTERVAL)
                 with suppress(PlaywrightError):  # the reload is under way
-                    html = await page.content()
-                    if html and not browser_notice(html):
+                    if not unresolved(await page.content()):
                         return True
     return False
 

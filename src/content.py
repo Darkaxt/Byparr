@@ -4,8 +4,9 @@ from http import HTTPStatus
 from fastapi import HTTPException
 from playwright.async_api import Page, Response
 
+from src.challenge import unresolved
 from src.engine import Error as PlaywrightError
-from src.http_policy import browser_notice, is_pdf
+from src.http_policy import is_pdf
 from src.models import LinkRequest
 from src.utils import logger
 
@@ -21,15 +22,17 @@ async def build_response_content(
     page_html: str | None,
 ) -> tuple[str, str]:
     """Build (content_type, response_content) from the settled page."""
-    if request.return_only_cookies:
-        return "text/html", ""
-
     content_type = (
         page_request.headers.get("content-type", "text/html")
         if page_request
         else "text/html"
     )
     mime = content_type.split(";", 1)[0].strip().lower()
+    if mime == "text/html" and page_html is not None and unresolved(page_html):
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unresolved browser check")
+    if request.return_only_cookies:
+        return "text/html", ""
+
     if page_request and (
         mime == "application/json"
         or mime.endswith("+json")
@@ -55,10 +58,7 @@ async def build_response_content(
         if page_html is not None and not challenge_detected
         else await page.content()
     )
-    # An empty text is a reload that never finished, not a page.
-    if mime == "text/html" and (
-        not response_content or browser_notice(response_content)
-    ):
+    if mime == "text/html" and unresolved(response_content):
         raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unresolved browser check")
     return content_type, response_content
 

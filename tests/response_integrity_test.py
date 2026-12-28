@@ -144,6 +144,43 @@ async def test_batch_reads_the_page_after_its_own_check():
 
 
 @pytest.mark.asyncio
+async def test_batch_reads_an_ordinary_page_once():
+    """A page that breaks after it was read still counts."""
+    dep = batch_dep()
+    article = dep.page.content.return_value
+    dep.page.content.side_effect = [article, PlaywrightError("closed")]
+    (result,) = await owui.load_urls(["https://example.test"], dep.page)
+    assert "main article body" in result.page_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("html", [NOTICE, ""])
+async def test_unresolved_page_is_no_result_anywhere(html, monkeypatch):
+    """Neither the text of a batch nor cookies alone make it a success."""
+    monkeypatch.setattr(challenge, "NOTICE_SECONDS", 0.3)
+    dep, batch = fake_dep(), batch_dep()
+    dep.page.content.return_value = batch.page.content.return_value = html
+    (result,) = await owui.load_urls(["https://example.test"], batch.page)
+    assert result.page_content == ""
+    with pytest.raises(HTTPException) as error:
+        await read_item(LinkRequest(url=dep.page.url, returnOnlyCookies=True), dep)
+    assert error.value.status_code == HTTPStatus.BAD_GATEWAY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scripted", [True, False])
+async def test_known_page_error_beats_a_short_deadline(scripted):
+    """Waiting for a reload must not turn a 502 into a 408."""
+    dep = fake_dep()
+    dep.page.title.side_effect = PlaywrightError("broken page")
+    script = {"script": "() => 1"} if scripted else {}
+    request = LinkRequest(url=dep.page.url, maxTimeout=1000, **script)
+    with pytest.raises(HTTPException) as error:
+        await read_item(request, dep)
+    assert error.value.status_code == HTTPStatus.BAD_GATEWAY
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reloads", [True, False])
 async def test_page_call_broken_by_a_reload_is_followed(reloads):
     """The browser reports the navigation only after the failed call."""

@@ -512,8 +512,10 @@ async def _navigate_and_solve(
                 )
             except PlaywrightError:
                 # A page call can break just before its reload is reported.
+                # Without one, leave time to report the error itself.
+                grace = min(timer.remaining() / 2, COMMIT_SECONDS)
                 with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(min(timer.remaining(), COMMIT_SECONDS)):
+                    async with asyncio.timeout(grace):
                         await committed.wait()
                 if not committed.is_set():
                     raise

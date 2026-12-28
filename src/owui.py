@@ -13,7 +13,7 @@ from playwright.async_api import Page
 from pydantic import BaseModel, Field
 
 from src.admission import run_until_disconnect
-from src.challenge import NOTICE_SECONDS, outlast_notice
+from src.challenge import NOTICE_SECONDS, outlast_notice, unresolved
 from src.consts import OWUI_API_KEY
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.errors import describe
@@ -45,21 +45,22 @@ def require_auth(authorization: Annotated[str | None, Header()] = None) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-async def _extract_content(page: Page) -> str:
+async def _extract_content(page: Page, html: str) -> str:
     """Return the page's main article text, falling back to visible text."""
     # Parsing a large page would block every other request.
-    article = await asyncio.to_thread(trafilatura.extract, await page.content())
+    article = await asyncio.to_thread(trafilatura.extract, html)
     if article:
         return article
     result = await page.locator("body").inner_text()
     return "\n".join(line.strip() for line in result.splitlines() if line.strip())
 
 
-async def _settle(page: Page) -> None:
-    """Wait for the document and, if it ever calms down, its network."""
+async def _settle(page: Page) -> str:
+    """Read the document once it and, if it ever calms down, its network are ready."""
     await page.wait_for_load_state("domcontentloaded", timeout=30_000)
     with contextlib.suppress(PlaywrightTimeoutError):
         await page.wait_for_load_state("networkidle", timeout=15_000)
+    return await page.content()
 
 
 async def _load(url: str, page: Page) -> str:
@@ -69,10 +70,13 @@ async def _load(url: str, page: Page) -> str:
         message = "Only web addresses can be loaded"
         raise ValueError(message)
     await page.goto(url, timeout=60_000)
-    await _settle(page)
-    if await outlast_notice(page, await page.content(), NOTICE_SECONDS):
-        await _settle(page)
-    return await _extract_content(page)
+    html = await _settle(page)
+    if await outlast_notice(page, html, NOTICE_SECONDS):
+        html = await _settle(page)
+    if unresolved(html):
+        message = "Unresolved browser check"
+        raise RuntimeError(message)
+    return await _extract_content(page, html)
 
 
 async def load_urls(urls: list[str], page: Page) -> list[LoadResult]:
