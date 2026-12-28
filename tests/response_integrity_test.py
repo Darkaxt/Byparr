@@ -135,13 +135,36 @@ async def test_missing_document_during_a_reload_is_not_a_page(arrives, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_batch_reads_the_page_after_its_own_check():
+@pytest.mark.parametrize("first", [NOTICE, "", PlaywrightError("context destroyed")])
+async def test_batch_reads_the_page_after_its_own_check(first):
     """/load must not return the notice as the text of the page."""
     dep = batch_dep()
     article = dep.page.content.return_value
-    dep.page.content.side_effect = [NOTICE, NOTICE, "", article, article]
+    dep.page.content.side_effect = [first, NOTICE, "", article, article]
     (result,) = await owui.load_urls(["https://example.test"], dep.page)
     assert "main article body" in result.page_content
+
+
+@pytest.mark.asyncio
+async def test_batch_reads_again_when_another_document_came():
+    """A reload just before the read shows only the first part of the new page."""
+    dep = batch_dep()
+    page, article = dep.page, dep.page.content.return_value
+    listeners = []
+    page.on = lambda _event, listener: listeners.append(listener)
+    page.remove_listener = lambda _event, listener: listeners.remove(listener)
+    parts = ["<p>first part</p>", article]
+
+    async def content():
+        if len(parts) > 1:
+            listeners[0](page.main_frame)
+        return parts.pop(0)
+
+    page.content = content
+    (result,) = await owui.load_urls(["https://example.test"], page)
+    assert "main article body" in result.page_content
+    assert not parts
+    assert not listeners
 
 
 @pytest.mark.asyncio

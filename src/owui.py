@@ -9,12 +9,13 @@ from typing import Annotated
 
 import trafilatura
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from playwright.async_api import Page
+from playwright.async_api import Frame, Page
 from pydantic import BaseModel, Field
 
 from src.admission import run_until_disconnect
 from src.challenge import NOTICE_SECONDS, outlast_notice, unresolved
 from src.consts import OWUI_API_KEY
+from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.errors import describe
 from src.utils import BrowserFactory, get_browser_factory, logger
@@ -24,6 +25,7 @@ router = APIRouter(tags=["Open WebUI"])
 # Open WebUI sends at most 20 addresses at a time.
 MAX_URLS = 50
 BATCH_SECONDS = 300
+SETTLE_ATTEMPTS = 3
 
 
 class LoadRequest(BaseModel):
@@ -57,10 +59,30 @@ async def _extract_content(page: Page, html: str) -> str:
 
 async def _settle(page: Page) -> str:
     """Read the document once it and, if it ever calms down, its network are ready."""
-    await page.wait_for_load_state("domcontentloaded", timeout=30_000)
-    with contextlib.suppress(PlaywrightTimeoutError):
-        await page.wait_for_load_state("networkidle", timeout=15_000)
-    return await page.content()
+    moved = asyncio.Event()
+
+    def navigated(frame: Frame) -> None:
+        if frame == page.main_frame:
+            moved.set()
+
+    html = ""
+    page.on("framenavigated", navigated)
+    try:
+        for _ in range(SETTLE_ATTEMPTS):
+            moved.clear()
+            await page.wait_for_load_state("domcontentloaded", timeout=30_000)
+            with contextlib.suppress(PlaywrightTimeoutError):
+                await page.wait_for_load_state("networkidle", timeout=15_000)
+            try:
+                html = await page.content()
+            except PlaywrightError:
+                html = ""  # broken by a reload: unresolved until the next one comes
+            if not moved.is_set():
+                break
+            # What was read may be the first part of the next document.
+    finally:
+        page.remove_listener("framenavigated", navigated)
+    return html
 
 
 async def _load(url: str, page: Page) -> str:
