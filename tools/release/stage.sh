@@ -10,7 +10,7 @@ work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 mkdir "$work/build" "$work/build/libs"
 # Files between the steps, not pipes: a failed writer must stop the script.
-git archive -o "$work/source.tar" "$sha" src tests tools runtime main.py Dockerfile.custom uv.lock
+git archive -o "$work/source.tar" "$sha" src recognition_worker tests tools runtime main.py Dockerfile.custom uv.lock
 tar xf "$work/source.tar" -C "$work/build"
 (cd "$work/build" && python -B tools/stage_cleaner.py . > /dev/null)
 (cd "$work/build" && python -B tools/http_wheels.py http-wheels --arch amd64 > /dev/null)

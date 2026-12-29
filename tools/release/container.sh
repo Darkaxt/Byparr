@@ -18,6 +18,7 @@ exec docker run --rm --cpus 1 --cpu-shares 256 --memory 2g --memory-swap 2g --pi
   $(for cache in invisible-playwright/fonts:8m invisible-playwright/geoip:256m mozilla:8m fontconfig:8m mesa_shader_cache:16m; do
     echo "--tmpfs /cache/${cache%:*}:rw,nosuid,nodev,size=${cache#*:},uid=1000,gid=1000"
   done) \
+  --mount "type=bind,src=$PWD/recognition_worker,dst=/app/recognition_worker,readonly" \
   --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
   --mount "type=bind,src=$PWD/tests,dst=/app/tests,readonly" \
   --mount "type=bind,src=$PWD/libs,dst=/probe/libs,readonly" \
