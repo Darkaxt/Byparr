@@ -69,14 +69,54 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Server:
 
 
 def test_success_keeps_the_old_file_as_rollback(server: Server) -> None:
-    """Name the new version and keep the way back."""
+    """Name the new version, set stop_grace_period, and keep the way back."""
     swap.main()
     text = server.active.read_text()
     assert NEW in text
+    assert "stop_grace_period: 165s" in text
     assert "custom-post-relay-abcdef1" in text
     assert '"git:abcdef1"' in text
     (backup,) = server.active.parent.glob("compose.rollback-pre-*.yaml")
     assert backup.read_text() == COMPOSE
+
+
+def test_swap_updates_existing_stop_grace_period(server: Server) -> None:
+    """Replace an older stop_grace_period while keeping the exact old rollback."""
+    before = COMPOSE.replace(f"image: {OLD}\n", f"image: {OLD}\n    stop_grace_period: 90s\n")
+    server.active.write_text(before)
+    swap.main()
+    text = server.active.read_text()
+    assert "stop_grace_period: 165s" in text
+    assert "stop_grace_period: 90s" not in text
+    (backup,) = server.active.parent.glob("compose.rollback-pre-*.yaml")
+    assert backup.read_text() == before
+
+
+def test_idle_counts_recognition_when_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recognition active or queued work blocks idle() when /ready reports it."""
+    base = {
+        "browser": {"active": False, "queued": 0},
+        "http": {"active": 0, "queued": 0},
+        "relay": {"active": 0, "queued": 0, "solving": 0},
+    }
+    monkeypatch.setattr(swap, "docker", lambda *_args: "sl local_address st\n")
+    monkeypatch.setattr(swap, "ready", lambda: base)
+    assert swap.idle() is True
+
+    monkeypatch.setattr(
+        swap, "ready", lambda: base | {"recognition": {"active": 1, "queued": 0}}
+    )
+    assert swap.idle() is False
+
+    monkeypatch.setattr(
+        swap, "ready", lambda: base | {"recognition": {"active": 0, "queued": 2}}
+    )
+    assert swap.idle() is False
+
+    monkeypatch.setattr(
+        swap, "ready", lambda: base | {"recognition": {"active": 0, "queued": 0}}
+    )
+    assert swap.idle() is True
 
 
 @pytest.mark.parametrize("cause", ["unhealthy", "interrupted"])

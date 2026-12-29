@@ -21,6 +21,7 @@ from pathlib import Path
 
 ACTIVE = Path("/opt/byparr/compose.yaml")
 BUILD = Path("/opt/byparr-build")
+STOP_GRACE_PERIOD = "165s"
 SAME = [
     "NanoCpus",
     "Memory",
@@ -57,7 +58,8 @@ def idle():
     status = ready()
     if not status or any(
         status[part].get(count)
-        for part in ("browser", "http", "relay")
+        for part in ("browser", "http", "relay", "recognition")
+        if part in status
         for count in ("active", "queued", "solving")
     ):
         return False
@@ -138,6 +140,20 @@ def main():
     after, labels = re.subn(
         r"(io\.darkaxt\.byparr\.source: ).*", rf'\g<1>"git:{sha}"', after
     )
+    if re.search(r"(?m)^    stop_grace_period:", after):
+        after = re.sub(
+            r"(?m)^(    stop_grace_period: ).*",
+            rf"\g<1>{STOP_GRACE_PERIOD}",
+            after,
+            count=1,
+        )
+    else:
+        after = re.sub(
+            r"(?m)^(    image: .*\n)",
+            rf"\g<1>    stop_grace_period: {STOP_GRACE_PERIOD}\n",
+            after,
+            count=1,
+        )
     if old["Image"] not in before or (versions, labels) != (1, 1):
         sys.exit("Compose does not match the running service; nothing changed")
     wait_until_idle()
