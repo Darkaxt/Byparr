@@ -17,12 +17,16 @@ from src.consts import (
     HOST,
     LOG_LEVEL,
     PORT,
+    RECOGNITION_ADDRESS,
+    RECOGNITION_BACKEND,
+    RECOGNITION_MOCK,
+    RECOGNITION_QUEUE,
     SHUTDOWN_CLEANUP_SECONDS,
     SHUTDOWN_GRACE_SECONDS,
     SHUTDOWN_HARD_SECONDS,
     VERSION,
 )
-from src.endpoints import health_check, router
+from src.endpoints import health_check, router, set_recognition_probe
 from src.errors import install
 from src.http_transport import http_admission
 from src.middlewares import LimitBody, LogRequest
@@ -37,6 +41,7 @@ logger.info("Using version %s", VERSION)
 logger.info("Log level set to %s", LOG_LEVEL_NAME)
 
 _ADMISSIONS = (browser_admission, http_admission, relay_admission)
+_recognition_service = None
 _hard_exit_timer: list[threading.Timer] = []
 
 
@@ -79,6 +84,8 @@ async def wait_for_cleanup(limit: float | None = None) -> None:
         async with asyncio.timeout(budget):
             for admission in _ADMISSIONS:
                 await admission.wait_idle()
+            if _recognition_service is not None:
+                await _recognition_service.close()
     except TimeoutError:
         logger.warning("Timed out waiting for active work to finish closing")
 
@@ -119,6 +126,24 @@ install(app)
 app.include_router(router=router)
 app.include_router(router=owui_router)
 app.include_router(router=relay_router)
+
+if RECOGNITION_BACKEND != "off":
+    from src.recognition.api import build_router as build_recognition_router
+    from src.recognition.backends import create_backend
+    from src.recognition.service import RecognitionService
+
+    _recognition_backend = create_backend(
+        RECOGNITION_BACKEND,
+        address=RECOGNITION_ADDRESS,
+        mock_path=RECOGNITION_MOCK,
+    )
+    if _recognition_backend is not None:
+        _recognition_service = RecognitionService(
+            _recognition_backend, queue_limit=RECOGNITION_QUEUE
+        )
+        _ADMISSIONS = (*_ADMISSIONS, _recognition_service)
+        set_recognition_probe(_recognition_service.probe_status)
+        app.include_router(router=build_recognition_router(_recognition_service))
 
 
 async def init():

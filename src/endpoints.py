@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import time
 import warnings
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
@@ -63,6 +64,17 @@ REPORT_SECONDS = 0.25
 router = APIRouter()
 router.post("/v1/epub")(deliver)
 
+_recognition_probe: Callable[[], Awaitable[dict[str, object]]] | None = None
+
+
+def set_recognition_probe(
+    probe: Callable[[], Awaitable[dict[str, object]]] | None,
+) -> None:
+    """Register or clear the optional /ready recognition status hook."""
+    global _recognition_probe  # noqa: PLW0603
+    _recognition_probe = probe
+
+
 BrowserDep = Annotated[BrowserDepClass, Depends(get_browser, scope="function")]
 BrowserFactoryDep = Annotated[BrowserFactory, Depends(get_browser_factory)]
 
@@ -70,13 +82,16 @@ BrowserFactoryDep = Annotated[BrowserFactory, Depends(get_browser_factory)]
 @router.get("/ready")
 async def readiness() -> dict[str, object]:
     """Report API readiness without browser launch or external traffic."""
-    return {
+    payload: dict[str, object] = {
         "status": "ok",
         "version": VERSION,
         "browser": browser_admission.status(),
         "http": http_admission.status(),
         "relay": relay_status(),
     }
+    if _recognition_probe is not None:
+        payload["recognition"] = await _recognition_probe()
+    return payload
 
 
 @router.get("/usage")

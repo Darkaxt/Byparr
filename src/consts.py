@@ -1,4 +1,5 @@
 import logging
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,6 +27,11 @@ class Settings(BaseSettings):
     shutdown_cleanup_seconds: int = Field(default=45, ge=1, le=120)
     shutdown_hard_seconds: int = Field(default=150, ge=1, le=300)
 
+    recognition_backend: Literal["off", "mock", "worker"] = "off"
+    recognition_queue: int = Field(default=4, ge=0, le=16)
+    recognition_address: str = "unix:/run/byparr-recognition/worker.sock"
+    recognition_mock: str | None = None
+
 
 settings = Settings()
 
@@ -48,3 +54,8 @@ BROWSER_QUEUE_LIMIT = settings.browser_queue_limit
 SHUTDOWN_GRACE_SECONDS = settings.shutdown_grace_seconds
 SHUTDOWN_CLEANUP_SECONDS = settings.shutdown_cleanup_seconds
 SHUTDOWN_HARD_SECONDS = settings.shutdown_hard_seconds
+
+RECOGNITION_BACKEND = settings.recognition_backend
+RECOGNITION_QUEUE = settings.recognition_queue
+RECOGNITION_ADDRESS = settings.recognition_address
+RECOGNITION_MOCK = settings.recognition_mock
