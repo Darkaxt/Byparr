@@ -110,10 +110,11 @@ start_core_service() {
   cname=$1
   port=$2
   shift 2
-  # Exact production limits of tools/release/container.sh, sharing driver loopback.
+  # Production limits of compose.production.yaml, sharing driver loopback.
+  # No --cpu-shares: production uses default 1024 so the service outranks the worker's 256.
   # shellcheck disable=SC2046 - the tmpfs list is meant to split
   docker run -d --rm --name "$cname" --network "container:$driver_name" \
-    --cpus 1 --cpu-shares 256 --memory 2g --memory-swap 2g --pids-limit 512 \
+    --cpus 1 --memory 2g --memory-swap 2g --pids-limit 512 \
     --read-only --cap-drop ALL --security-opt no-new-privileges:true --no-healthcheck \
     --env HOME=/tmp --env PYTHONPATH=/app --env HOST=127.0.0.1 --env "PORT=$port" \
     --env BYPARR_EPUB_ORIGIN=http://127.0.0.1:18190 --env LOG_LEVEL=WARNING \
@@ -221,6 +222,13 @@ run_service_part() {
   suite=$1
   rounds=$2
   quick_flag=${3:-0}
+  case "$suite" in
+    http) per_round=5 ;;
+    v1|epub|load) per_round=30 ;;
+    *) per_round=90 ;;
+  esac
+  svc_timeout=$((120 + (rounds + 1) * per_round))
+  driver_sleep=$((svc_timeout + 300))
   firefox_bin=$(timeout 30 docker run --rm --network none --entrypoint sh "$core_image" \
     -c 'ls /cache/invisible-playwright/firefox-*/firefox')
 
@@ -231,7 +239,7 @@ run_service_part() {
     --env HOME=/tmp --env PYTHONPATH=/app \
     --mount "type=volume,src=$sock_vol,dst=/run/byparr-recognition" \
     --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
-    --workdir /app --entrypoint /bin/sleep "$core_image" 3600 >/dev/null
+    --workdir /app --entrypoint /bin/sleep "$core_image" "$driver_sleep" >/dev/null
 
   wait_rc=0
   timeout 120 docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
@@ -290,14 +298,14 @@ asyncio.run(wait_all())
 
   rc=0
   # shellcheck disable=SC2086 - extra_args holds optional flags
-  timeout 600 docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
+  timeout "$svc_timeout" docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
     --part service --suite "$suite" --rounds "$rounds" --warmup 1 \
     --fixture-port 18190 \
     --url-off http://127.0.0.1:18191 \
     --url-busy http://127.0.0.1:18192 \
     --url-unavailable http://127.0.0.1:18193 $extra_args || rc=$?
   if [ "$rc" = 124 ]; then
-    echo "FAILED: service benchmark ($suite) timed out after 600s" >&2
+    echo "FAILED: service benchmark ($suite) timed out after ${svc_timeout}s" >&2
     for cname in "$worker_name" "$off_name" "$busy_name" "$unavail_name"; do
       dump_logs "$cname"
     done
