@@ -235,6 +235,32 @@ def test_interleaved_rotates_and_discards_warmup() -> None:
     assert res["busy"].samples_ms == [10.0, 10.0]
 
 
+def test_paired_within_round_removes_machine_drift() -> None:
+    """Paired within-round comparison removes shared host drift from noise."""
+    # Host drifts from 100 ms to 200 ms across rounds, but unavailable is always +2%
+    off = rb.SeriesSummary(samples_ms=[100.0, 125.0, 150.0, 175.0, 200.0])
+    unavail = rb.SeriesSummary(samples_ms=[102.0, 127.5, 153.0, 178.5, 204.0])
+    row = rb.evaluate_relative(
+        endpoint="/v1/epub",
+        state="unavailable",
+        metric="median",
+        series=unavail,
+        off_series=off,
+        tolerance_pct=5.0,
+        symmetric=True,
+    )
+    assert row.verdict == "passed"
+    assert row.diff_pct == pytest.approx(2.0)
+
+
+def test_parse_rfc3339_started_at() -> None:
+    """Docker State.StartedAt nanosecond timestamps parse cleanly."""
+    ts = rb._parse_rfc3339_ts("2026-12-30T00:36:43.123456789Z")  # noqa: SLF001
+    assert ts is not None
+    assert ts > 1_700_000_000.0
+    assert rb._parse_rfc3339_ts("0001-01-01T00:00:00Z") is None  # noqa: SLF001
+
+
 def test_local_mock_benchmark_runs_over_real_http() -> None:
     """Point 8: local benchmark starts 3 uvicorn processes and runs over real HTTP."""
     result = asyncio.run(

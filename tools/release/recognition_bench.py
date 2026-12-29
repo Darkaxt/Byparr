@@ -28,6 +28,7 @@ import zipfile
 import zlib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -47,6 +48,7 @@ State = Literal["off", "busy", "unavailable"]
 EXIT_PASSED = 0
 EXIT_FAILED = 1
 EXIT_NOT_DECIDABLE = 3
+EXIT_REQUEST_FAILURE = 4
 
 BUSY_MAX_INCREASE_PCT = 15.0
 UNAVAILABLE_MAX_DIFF_PCT = 5.0
@@ -135,7 +137,13 @@ class BusyStats:
 
     completed: int = 0
     failures: int = 0
+    active_seconds: float = 0.0
     errors: list[str] = field(default_factory=list)
+
+    @property
+    def jobs_per_sec(self) -> float:
+        """Completed jobs per second of active busy load."""
+        return self.completed / self.active_seconds if self.active_seconds > 0.0 else 0.0
 
 
 def percentile(values: Sequence[float], pct: float) -> float:
@@ -194,6 +202,37 @@ def required_repetitions(
     return max(needed, current_n + 1)
 
 
+def paired_diff_and_noise(
+    samples: Sequence[float],
+    off_samples: Sequence[float],
+    *,
+    seed: int = 0,
+    resamples: int = 500,
+) -> tuple[float, float | None]:
+    """Return (median paired relative diff %, 95% bootstrap CI half-width %)."""
+    paired = [
+        ((s - o) / o) * 100.0
+        for s, o in zip(samples, off_samples, strict=True)
+        if o > 0.0
+    ]
+    if not paired:
+        return 0.0, None
+    med = percentile(paired, 50.0)
+    n = len(paired)
+    if n < MIN_SAMPLES_FOR_NOISE:
+        return med, None
+    if min(paired) == max(paired):
+        return med, 0.0
+    rng = random.Random(seed)  # noqa: S311
+    boots = [
+        percentile([paired[rng.randrange(n)] for _ in range(n)], 50.0)
+        for _ in range(resamples)
+    ]
+    lo = percentile(boots, 2.5)
+    hi = percentile(boots, 97.5)
+    return med, (hi - lo) / 2.0
+
+
 def evaluate_relative(
     *,
     endpoint: str,
@@ -204,12 +243,11 @@ def evaluate_relative(
     tolerance_pct: float,
     symmetric: bool,
 ) -> ServiceRow:
-    """Evaluate a relative-tolerance row using combined bootstrap noise of both series."""
+    """Evaluate a relative-tolerance row using paired within-round bootstrap noise."""
     tol_label = f"+/-{tolerance_pct:.0f}%" if symmetric else f"<=+{tolerance_pct:.0f}%"
     val = series.median_ms if metric == "median" else series.p95_ms
     off_val = off_series.median_ms if metric == "median" else off_series.p95_ms
     off_noise = median_noise_pct(off_series.samples_ms)
-    cur_noise = median_noise_pct(series.samples_ms)
 
     if series.failures > 0 or off_series.failures > 0 or val is None or off_val is None:
         reasons: list[str] = []
@@ -232,8 +270,20 @@ def evaluate_relative(
             note="; ".join(reasons),
         )
 
-    diff = ((val - off_val) / off_val * 100.0) if off_val > 0.0 else 0.0
-    if off_noise is None or cur_noise is None:
+    if metric == "median" and series.count == off_series.count:
+        diff, combined_noise = paired_diff_and_noise(
+            series.samples_ms, off_series.samples_ms
+        )
+    else:
+        diff = ((val - off_val) / off_val * 100.0) if off_val > 0.0 else 0.0
+        cur_noise = median_noise_pct(series.samples_ms)
+        combined_noise = (
+            math.hypot(off_noise, cur_noise)
+            if off_noise is not None and cur_noise is not None
+            else None
+        )
+
+    if combined_noise is None:
         return ServiceRow(
             endpoint=endpoint,
             state=state,
@@ -244,10 +294,9 @@ def evaluate_relative(
             off_noise_pct=off_noise,
             tolerance=tol_label,
             verdict="not decidable",
-            note="need >=2 samples per series to measure noise",
+            note="need >=2 rounds to measure noise",
         )
 
-    combined_noise = math.hypot(off_noise, cur_noise)
     measure = abs(diff) if symmetric else diff
     if measure - combined_noise > tolerance_pct:
         return ServiceRow(
@@ -623,10 +672,37 @@ def validate_worker_scores(scores: Sequence[object], expected_count: int) -> Non
             raise ValueError(msg)
 
 
-async def wait_worker_ready(worker_address: str, timeout_s: float = 90.0) -> float:
+def _parse_rfc3339_ts(raw: str) -> float | None:
+    """Parse Docker State.StartedAt (RFC3339 with optional nanoseconds) to epoch seconds."""
+    text = raw.strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    if "." in text:
+        head, tail = text.split(".", 1)
+        frac = "".join(ch for ch in tail if ch.isdigit())[:6].ljust(6, "0")
+        tz = tail[len("".join(ch for ch in tail if ch.isdigit())) :]
+        text = f"{head}.{frac}{tz}"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+async def wait_worker_ready(
+    worker_address: str,
+    timeout_s: float = 90.0,
+    *,
+    started_at: str | None = None,
+) -> float:
     """Poll worker probe until state == 'ready' within timeout_s; return elapsed ms."""
     from src.recognition.worker_client import WorkerClient  # noqa: PLC0415
 
+    started_ts = _parse_rfc3339_ts(started_at) if started_at else None
     client = WorkerClient(worker_address)
     start = time.perf_counter()
     deadline = start + timeout_s
@@ -636,6 +712,8 @@ async def wait_worker_ready(worker_address: str, timeout_s: float = 90.0) -> flo
             try:
                 probe = await client.probe(budget=remaining)
                 if probe.state == "ready":
+                    if started_ts is not None:
+                        return max(0.0, (time.time() - started_ts) * 1000.0)
                     return (time.perf_counter() - start) * 1000.0
             except Exception:  # noqa: S110
                 pass
@@ -871,13 +949,17 @@ def evaluate_busy_stats(
 ) -> ServiceRow:
     """Check that busy load had zero failures and at least min_completed jobs."""
     passed = stats.failures == 0 and stats.completed >= min_completed
+    rate = f"{stats.jobs_per_sec:.1f} jobs/s"
     if stats.failures > 0:
         sample_err = stats.errors[0] if stats.errors else "unknown"
-        note = f"{stats.failures} failures (e.g. {sample_err}); completed={stats.completed}"
+        note = (
+            f"{stats.failures} failures (e.g. {sample_err}); "
+            f"completed={stats.completed} ({rate})"
+        )
     elif stats.completed < min_completed:
-        note = f"only {stats.completed} completed (< {min_completed})"
+        note = f"only {stats.completed} completed (< {min_completed}, {rate})"
     else:
-        note = f"{stats.completed} completed, 0 failed"
+        note = f"{stats.completed} completed ({rate}), 0 failed"
     return evaluate_check(
         name="busy load (/v1/recognize)",
         value=float(stats.completed),
@@ -907,8 +989,11 @@ async def _check_status_post(
         raise RuntimeError(msg)
 
 
+Suite = Literal["http", "browser", "v1", "epub", "load", "all"]
+
+
 def _endpoint_specs(
-    fixture_url: str, suite: Literal["http", "browser", "all"]
+    fixture_url: str, suite: Suite
 ) -> list[tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]]:
     """Return (name, is_fast_p95, call_fn) for the requested service suite."""
     http_specs: list[tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]] = [
@@ -934,45 +1019,47 @@ def _endpoint_specs(
             ),
         ),
     ]
-    browser_specs: list[
-        tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]
-    ] = [
-        (
-            "/v1 (browser)",
-            False,
-            lambda c: _check_status_post(
-                c,
-                "/v1",
-                {"url": f"{fixture_url}/page", "transport": "browser", "maxTimeout": 60},
-                budget_s=65.0,
-            ),
+    v1_spec = (
+        "/v1 (browser)",
+        False,
+        lambda c: _check_status_post(
+            c,
+            "/v1",
+            {"url": f"{fixture_url}/page", "transport": "browser", "maxTimeout": 60},
+            budget_s=65.0,
         ),
-        (
+    )
+    epub_spec = (
+        "/v1/epub",
+        False,
+        lambda c: _check_status_post(
+            c,
             "/v1/epub",
-            False,
-            lambda c: _check_status_post(
-                c,
-                "/v1/epub",
-                {"url": f"{fixture_url}/book/bench/edition.html", "maxTimeout": 60000},
-                budget_s=65.0,
-            ),
+            {"url": f"{fixture_url}/book/bench/edition.html", "maxTimeout": 60000},
+            budget_s=65.0,
         ),
-        (
+    )
+    load_spec = (
+        "/load",
+        False,
+        lambda c: _check_status_post(
+            c,
             "/load",
-            False,
-            lambda c: _check_status_post(
-                c,
-                "/load",
-                {"urls": [f"{fixture_url}/article"]},
-                budget_s=65.0,
-            ),
+            {"urls": [f"{fixture_url}/article"]},
+            budget_s=65.0,
         ),
-    ]
-    if suite == "http":
-        return http_specs
-    if suite == "browser":
-        return browser_specs
-    return http_specs + browser_specs
+    )
+    by_suite: dict[
+        Suite, list[tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]]
+    ] = {
+        "http": http_specs,
+        "v1": [v1_spec],
+        "epub": [epub_spec],
+        "load": [load_spec],
+        "browser": [v1_spec, epub_spec, load_spec],
+        "all": [*http_specs, v1_spec, epub_spec, load_spec],
+    }
+    return by_suite[suite]
 
 
 async def _measure_with_optional_busy(
@@ -990,6 +1077,7 @@ async def _measure_with_optional_busy(
 
     stop = asyncio.Event()
     started = asyncio.Event()
+    turn_start = time.perf_counter()
     workers = [
         asyncio.create_task(
             _busy_loop(busy_client, rec_payload, stop, started, busy_stats)
@@ -1002,17 +1090,76 @@ async def _measure_with_optional_busy(
     finally:
         stop.set()
         await asyncio.gather(*workers, return_exceptions=True)
+        busy_stats.active_seconds += time.perf_counter() - turn_start
+
+
+def _append_endpoint_rows(
+    rows: list[ServiceRow],
+    *,
+    name: str,
+    is_fast: bool,
+    results: dict[State, SeriesSummary],
+    quick: bool,
+) -> None:
+    if is_fast:
+        rows.extend(
+            evaluate_absolute_p95(
+                endpoint=name,
+                state=state,
+                series=results[state],
+                off_series=results["off"],
+            )
+            for state in ("off", "busy", "unavailable")
+        )
+        if not quick:
+            rows.append(
+                evaluate_relative(
+                    endpoint=name,
+                    state="unavailable",
+                    metric="median",
+                    series=results["unavailable"],
+                    off_series=results["off"],
+                    tolerance_pct=UNAVAILABLE_MAX_DIFF_PCT,
+                    symmetric=True,
+                )
+            )
+    else:
+        rows.append(
+            evaluate_relative(
+                endpoint=name,
+                state="busy",
+                metric="median",
+                series=results["busy"],
+                off_series=results["off"],
+                tolerance_pct=BUSY_MAX_INCREASE_PCT,
+                symmetric=False,
+            )
+        )
+        if not quick:
+            rows.append(
+                evaluate_relative(
+                    endpoint=name,
+                    state="unavailable",
+                    metric="median",
+                    series=results["unavailable"],
+                    off_series=results["off"],
+                    tolerance_pct=UNAVAILABLE_MAX_DIFF_PCT,
+                    symmetric=True,
+                )
+            )
 
 
 async def run_service_benchmark(
     *,
     urls: dict[State, str],
     fixture_url: str,
-    suite: Literal["http", "browser", "all"],
+    suite: Suite,
     rounds: int = 3,
     warmup: int = 1,
     min_busy_jobs: int = MIN_BUSY_JOBS_DEFAULT,
     restarts: dict[str, int] | None = None,
+    quick: bool = False,
+    fixture_engine: bool = False,
 ) -> dict[str, Any]:
     """Measure core service endpoints over HTTP across off, busy and unavailable."""
     small_png = make_synthetic_png(64, 64, seed=7)
@@ -1024,6 +1171,7 @@ async def run_service_benchmark(
     busy_stats = BusyStats()
     specs = _endpoint_specs(fixture_url, suite)
     rows: list[ServiceRow] = []
+    request_failures = 0
 
     clients = {
         state: httpx.AsyncClient(base_url=url, trust_env=False)
@@ -1051,56 +1199,17 @@ async def run_service_benchmark(
                 warmup=warmup,
                 measure_fn=_measure,
             )
-            if is_fast:
-                rows.extend(
-                    evaluate_absolute_p95(
-                        endpoint=name,
-                        state=state,
-                        series=results[state],
-                        off_series=results["off"],
-                    )
-                    for state in ("off", "busy", "unavailable")
-                )
-                rows.append(
-                    evaluate_relative(
-                        endpoint=name,
-                        state="unavailable",
-                        metric="median",
-                        series=results["unavailable"],
-                        off_series=results["off"],
-                        tolerance_pct=UNAVAILABLE_MAX_DIFF_PCT,
-                        symmetric=True,
-                    )
-                )
-            else:
-                rows.append(
-                    evaluate_relative(
-                        endpoint=name,
-                        state="busy",
-                        metric="median",
-                        series=results["busy"],
-                        off_series=results["off"],
-                        tolerance_pct=BUSY_MAX_INCREASE_PCT,
-                        symmetric=False,
-                    )
-                )
-                rows.append(
-                    evaluate_relative(
-                        endpoint=name,
-                        state="unavailable",
-                        metric="median",
-                        series=results["unavailable"],
-                        off_series=results["off"],
-                        tolerance_pct=UNAVAILABLE_MAX_DIFF_PCT,
-                        symmetric=True,
-                    )
-                )
+            request_failures += sum(s.failures for s in results.values())
+            _append_endpoint_rows(
+                rows, name=name, is_fast=is_fast, results=results, quick=quick
+            )
 
         idle_ok, idle_note = await wait_busy_idle(clients["busy"])
     finally:
         for client in clients.values():
             await client.aclose()
 
+    request_failures += busy_stats.failures
     rows.append(evaluate_busy_stats(busy_stats, min_completed=min_busy_jobs))
     rows.append(
         evaluate_check(
@@ -1112,22 +1221,31 @@ async def run_service_benchmark(
         )
     )
     if restarts:
-        for cname, count in restarts.items():
-            rows.append(
-                evaluate_check(
-                    name=f"restarts ({cname})",
-                    value=float(count),
-                    passed=count == 0,
-                    tolerance="0",
-                    note="" if count == 0 else f"RestartCount={count}",
-                )
+        rows.extend(
+            evaluate_check(
+                name=f"restarts ({cname})",
+                value=float(count),
+                passed=count == 0,
+                tolerance="0",
+                note="" if count == 0 else f"RestartCount={count}",
             )
+            for cname, count in restarts.items()
+        )
 
-    verdict = overall_verdict([], rows)
+    scored_rows = [
+        r
+        for r in rows
+        if not (fixture_engine and r.state == "busy" and "failed" not in r.note)
+    ]
+    verdict = overall_verdict([], scored_rows)
     return {
         "mode": f"service-{suite}",
+        "quick": quick,
+        "fixture_engine": fixture_engine,
+        "request_failures": request_failures,
         "busy_recognition_completed": busy_stats.completed,
         "busy_recognition_failures": busy_stats.failures,
+        "busy_jobs_per_sec": round(busy_stats.jobs_per_sec, 1),
         "verdict": verdict,
         "service_rows": [asdict(r) for r in rows],
         "table": format_service_table(rows),
@@ -1261,6 +1379,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="local-mock",
     )
     parser.add_argument("--worker-address", default="unix:/run/byparr-recognition/worker.sock")
+    parser.add_argument("--started-at", default=None)
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--case", choices=WORKER_CASES, default=None)
@@ -1276,7 +1395,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--url-busy", default="http://127.0.0.1:18192")
     parser.add_argument("--url-unavailable", default="http://127.0.0.1:18193")
     parser.add_argument("--fixture-port", type=int, default=18190)
-    parser.add_argument("--suite", choices=("http", "browser", "all"), default="all")
+    parser.add_argument(
+        "--suite", choices=("http", "browser", "v1", "epub", "load", "all"), default="all"
+    )
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--fixture-engine", action="store_true")
     parser.add_argument("--min-busy-jobs", type=int, default=MIN_BUSY_JOBS_DEFAULT)
     parser.add_argument("--restarts-json", default=None)
     parser.add_argument("--json", action="store_true", dest="as_json")
@@ -1321,6 +1444,32 @@ def _handle_format_worker(args: argparse.Namespace) -> int:
     return verdict_exit_code(verdict)
 
 
+def _print_service_result(result: dict[str, Any], *, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["table"])
+        if result.get("quick"):
+            print(
+                "\nNote: +/-5% unavailable rows omitted in quick mode; "
+                "run service-http, service-v1, service-epub or service-load to decide them."
+            )
+        if result.get("fixture_engine"):
+            print(
+                "Note: WORKER_ENGINE=fixture is not representative for busy load; "
+                "busy rows are informational and do not fail the run."
+            )
+        print(
+            f"\nOverall: {result['verdict']} "
+            f"(busy /v1/recognize: {result['busy_recognition_completed']} ok, "
+            f"{result['busy_recognition_failures']} failed, "
+            f"{result['busy_jobs_per_sec']:.1f} jobs/s)"
+        )
+    if result.get("request_failures", 0) > 0:
+        return EXIT_REQUEST_FAILURE
+    return verdict_exit_code(result["verdict"])
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = _parse_args(argv)
@@ -1329,7 +1478,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.part == "wait-ready":
         elapsed_ms = asyncio.run(
-            wait_worker_ready(args.worker_address, timeout_s=args.timeout)
+            wait_worker_ready(
+                args.worker_address,
+                timeout_s=args.timeout,
+                started_at=args.started_at,
+            )
         )
         print(f"{elapsed_ms:.1f}")
         return EXIT_PASSED
@@ -1361,6 +1514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.part == "service":
         restarts = json.loads(args.restarts_json) if args.restarts_json else None
+        fixture_eng = args.fixture_engine or os.getenv("WORKER_ENGINE") == "fixture"
         with LocalFixtureServer(port=args.fixture_port) as fixture:
             result = asyncio.run(
                 run_service_benchmark(
@@ -1375,6 +1529,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     warmup=args.warmup,
                     min_busy_jobs=args.min_busy_jobs,
                     restarts=restarts,
+                    quick=args.quick,
+                    fixture_engine=fixture_eng,
                 )
             )
     else:
@@ -1385,17 +1541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_busy_jobs=args.min_busy_jobs,
             )
         )
-
-    if args.as_json:
-        print(json.dumps(result, indent=2))
-    else:
-        print(result["table"])
-        print(
-            f"\nOverall: {result['verdict']} "
-            f"(busy /v1/recognize: {result['busy_recognition_completed']} ok, "
-            f"{result['busy_recognition_failures']} failed)"
-        )
-    return verdict_exit_code(result["verdict"])
+    return _print_service_result(result, as_json=args.as_json)
 
 
 if __name__ == "__main__":

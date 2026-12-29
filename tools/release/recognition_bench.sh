@@ -1,12 +1,13 @@
 #!/bin/sh
-# usage: recognition_bench.sh CORE_IMAGE WORKER_IMAGE [quick|worker|service-http|service-browser]
+# usage: recognition_bench.sh CORE_IMAGE WORKER_IMAGE [quick|worker|service-http|service-v1|service-epub|service-load|service-browser]
 # Benchmarks the recognition worker (part a) and its effect on the core service
-# (part b). Uses only containers and volumes prefixed with byparr-bench, binds
-# nothing outside loopback, and always removes its containers and volumes.
+# (part b). Optional BENCH_ROUNDS overrides the round count of any profile.
+# Uses only containers and volumes prefixed with byparr-bench, binds nothing
+# outside loopback, and always removes its containers and volumes.
 set -eu
 
 if [ "$#" -lt 2 ]; then
-  echo "usage: $0 CORE_IMAGE WORKER_IMAGE [quick|worker|service-http|service-browser]" >&2
+  echo "usage: $0 CORE_IMAGE WORKER_IMAGE [quick|worker|service-http|service-v1|service-epub|service-load|service-browser]" >&2
   exit 2
 fi
 
@@ -134,6 +135,7 @@ run_worker_part() {
   total_jobs=$((rounds + warmup))
   rows_file="$tmp_dir/worker-${threads}.json"
   start_worker "$threads"
+  started_at=$(docker inspect -f '{{.State.StartedAt}}' "$worker_name" 2>/dev/null || true)
 
   wait_rc=0
   start_ms=$(timeout 120 docker run --rm --network none \
@@ -143,7 +145,7 @@ run_worker_part() {
     --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
     --workdir /app --entrypoint /app/.venv/bin/python \
     "$core_image" tools/release/recognition_bench.py \
-    --part wait-ready --timeout 90) || wait_rc=$?
+    --part wait-ready --timeout 90 --started-at "$started_at") || wait_rc=$?
   if [ "$wait_rc" != 0 ]; then
     echo "FAILED: worker wait-ready exited $wait_rc (threads=$threads)" >&2
     dump_logs "$worker_name"
@@ -218,6 +220,7 @@ run_worker_part() {
 run_service_part() {
   suite=$1
   rounds=$2
+  quick_flag=${3:-0}
   firefox_bin=$(timeout 30 docker run --rm --network none --entrypoint sh "$core_image" \
     -c 'ls /cache/invisible-playwright/firefox-*/firefox')
 
@@ -277,21 +280,33 @@ asyncio.run(wait_all())
     return 1
   fi
 
+  extra_args=""
+  if [ "$quick_flag" = 1 ]; then
+    extra_args="$extra_args --quick"
+  fi
+  if [ "$engine" = "fixture" ]; then
+    extra_args="$extra_args --fixture-engine"
+  fi
+
   rc=0
+  # shellcheck disable=SC2086 - extra_args holds optional flags
   timeout 600 docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
     --part service --suite "$suite" --rounds "$rounds" --warmup 1 \
     --fixture-port 18190 \
     --url-off http://127.0.0.1:18191 \
     --url-busy http://127.0.0.1:18192 \
-    --url-unavailable http://127.0.0.1:18193 || rc=$?
+    --url-unavailable http://127.0.0.1:18193 $extra_args || rc=$?
   if [ "$rc" = 124 ]; then
     echo "FAILED: service benchmark ($suite) timed out after 600s" >&2
-    rc=1
-  fi
-  if [ "$rc" = 1 ]; then
     for cname in "$worker_name" "$off_name" "$busy_name" "$unavail_name"; do
       dump_logs "$cname"
     done
+    rc=1
+  elif [ "$rc" = 4 ]; then
+    for cname in "$worker_name" "$off_name" "$busy_name" "$unavail_name"; do
+      dump_logs "$cname"
+    done
+    rc=1
   fi
 
   check_container_healthy "$worker_name" 1 || rc=1
@@ -309,7 +324,7 @@ asyncio.run(wait_all())
 overall_rc=0
 merge_rc() {
   code=$1
-  if [ "$code" = 1 ]; then
+  if [ "$code" = 1 ] || [ "$code" = 4 ]; then
     overall_rc=1
   elif [ "$code" = 3 ] && [ "$overall_rc" = 0 ]; then
     overall_rc=3
@@ -318,21 +333,30 @@ merge_rc() {
 
 case "$profile" in
   quick)
-    r=0; run_worker_part 2 3 || r=$?; merge_rc "$r"
-    r=0; run_service_part all 3 || r=$?; merge_rc "$r"
+    r=0; run_worker_part 2 "${BENCH_ROUNDS:-3}" || r=$?; merge_rc "$r"
+    r=0; run_service_part all "${BENCH_ROUNDS:-3}" 1 || r=$?; merge_rc "$r"
     ;;
   worker)
-    r=0; run_worker_part 1 5 || r=$?; merge_rc "$r"
-    r=0; run_worker_part 2 5 || r=$?; merge_rc "$r"
+    r=0; run_worker_part 1 "${BENCH_ROUNDS:-5}" || r=$?; merge_rc "$r"
+    r=0; run_worker_part 2 "${BENCH_ROUNDS:-5}" || r=$?; merge_rc "$r"
     ;;
   service-http)
-    r=0; run_service_part http 7 || r=$?; merge_rc "$r"
+    r=0; run_service_part http "${BENCH_ROUNDS:-60}" 0 || r=$?; merge_rc "$r"
+    ;;
+  service-v1)
+    r=0; run_service_part v1 "${BENCH_ROUNDS:-25}" 0 || r=$?; merge_rc "$r"
+    ;;
+  service-epub)
+    r=0; run_service_part epub "${BENCH_ROUNDS:-25}" 0 || r=$?; merge_rc "$r"
+    ;;
+  service-load)
+    r=0; run_service_part load "${BENCH_ROUNDS:-25}" 0 || r=$?; merge_rc "$r"
     ;;
   service-browser)
-    r=0; run_service_part browser 5 || r=$?; merge_rc "$r"
+    r=0; run_service_part browser "${BENCH_ROUNDS:-25}" 0 || r=$?; merge_rc "$r"
     ;;
   *)
-    echo "Unknown profile: $profile (expected quick, worker, service-http, or service-browser)" >&2
+    echo "Unknown profile: $profile (expected quick, worker, service-http, service-v1, service-epub, service-load, or service-browser)" >&2
     exit 2
     ;;
 esac
