@@ -48,28 +48,45 @@ MAX_PROBE_MS = 200.0
 MAX_SIGTERM_SECONDS = 5.0
 
 
+def _linux_pid_exists(pid: int) -> bool:
+    try:
+        status_text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in status_text.splitlines():
+        if line.startswith("State:"):
+            return not line.split()[1].startswith("Z")
+    return True
+
+
+def _win32_pid_exists(pid: int) -> bool:
+    import ctypes  # noqa: PLC0415
+
+    process_query_limited_information = 0x1000
+    handle = ctypes.windll.kernel32.OpenProcess(
+        process_query_limited_information,
+        0,
+        pid,
+    )
+    if not handle:
+        return False
+    exit_code = ctypes.c_ulong()
+    ok = ctypes.windll.kernel32.GetExitCodeProcess(
+        handle,
+        ctypes.byref(exit_code),
+    )
+    ctypes.windll.kernel32.CloseHandle(handle)
+    still_active = 259
+    return bool(ok and exit_code.value == still_active)
+
+
 def _pid_exists(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        import ctypes  # noqa: PLC0415
-
-        process_query_limited_information = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(
-            process_query_limited_information,
-            0,
-            pid,
-        )
-        if not handle:
-            return False
-        exit_code = ctypes.c_ulong()
-        ok = ctypes.windll.kernel32.GetExitCodeProcess(
-            handle,
-            ctypes.byref(exit_code),
-        )
-        ctypes.windll.kernel32.CloseHandle(handle)
-        still_active = 259
-        return bool(ok and exit_code.value == still_active)
+        return _win32_pid_exists(pid)
+    if sys.platform == "linux":
+        return _linux_pid_exists(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

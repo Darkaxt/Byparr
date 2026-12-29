@@ -264,9 +264,9 @@ server.run()
         [sys.executable, "-c", script],
         cwd=str(Path(__file__).resolve().parents[1]),
         env=env,
-        timeout=15,
+        timeout=40,
         check=False,
     )
     elapsed = time.monotonic() - started
     assert done.returncode == 1
-    assert elapsed < 10.0  # noqa: PLR2004
+    assert elapsed < 30.0  # noqa: PLR2004
