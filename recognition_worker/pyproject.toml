@@ -1,0 +1,23 @@
+# The recognition worker's own dependencies, apart from the core service.
+[project]
+name = "byparr-recognition-worker"
+version = "0.1.0"
+description = "Separate process that answers Byparr's recognition jobs"
+requires-python = "==3.14.*"
+dependencies = [
+    "numpy==2.6.0",
+    "onnxruntime==1.32.0",
+    "pillow==13.0.0",
+    "tokenizers==1.0.1",
+]
+
+[tool.uv]
+package = false
+# tokenizers needs it only to download from the hub, which the worker never does.
+override-dependencies = ["huggingface-hub; sys_platform == 'never'"]
+# The image is Linux; the other two are for development.
+environments = [
+    "sys_platform == 'linux'",
+    "sys_platform == 'win32'",
+    "sys_platform == 'darwin'",
+]
