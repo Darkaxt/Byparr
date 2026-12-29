@@ -1,10 +1,11 @@
-"""Unit and local mock integration tests for tools/release/recognition_bench.py."""
+"""Unit and local HTTP integration tests for tools/release/recognition_bench.py."""
 
 # ruff: noqa: PLR2004
 
 from __future__ import annotations
 
 import asyncio
+import struct
 import sys
 from pathlib import Path
 
@@ -62,10 +63,10 @@ def test_evaluate_relative_failed_request_fails() -> None:
 
 
 def test_evaluate_relative_noise_above_tolerance_is_not_decidable() -> None:
-    """When off-vs-off noise exceeds tolerance, verdict is 'not decidable' with needed reps."""
-    # High variance off series: median 100, stdev ~40 -> 95% half-width >> 5%
+    """When combined bootstrap noise makes a diff above tolerance undecidable, return not decidable."""
+    # Diff is +10% (above 5% tolerance), but off noise is ~40% -> diff - noise < 5% -> not decidable
     off = rb.SeriesSummary(samples_ms=[60.0, 100.0, 140.0, 100.0])
-    unavail = rb.SeriesSummary(samples_ms=[101.0, 102.0, 100.0, 101.0])
+    unavail = rb.SeriesSummary(samples_ms=[110.0, 111.0, 109.0, 110.0])
     row = rb.evaluate_relative(
         endpoint="/v1 (browser)",
         state="unavailable",
@@ -80,10 +81,11 @@ def test_evaluate_relative_noise_above_tolerance_is_not_decidable() -> None:
     assert row.off_noise_pct > 5.0
     assert "need ~" in row.note
     assert rb.overall_verdict([], [row]) == "not decidable"
+    assert rb.verdict_exit_code("not decidable") == 3
 
 
 def test_evaluate_relative_passed_and_failed_bounds() -> None:
-    """Low-noise series passes within tolerance and fails above it."""
+    """Low-noise series passes when diff + noise <= tol and fails when diff - noise > tol."""
     off = rb.SeriesSummary(samples_ms=[100.0, 100.5, 99.5, 100.0, 100.2])
     busy_ok = rb.SeriesSummary(samples_ms=[110.0, 111.0, 109.0, 110.5, 110.0])
     busy_bad = rb.SeriesSummary(samples_ms=[120.0, 121.0, 119.0, 120.5, 120.0])
@@ -108,6 +110,8 @@ def test_evaluate_relative_passed_and_failed_bounds() -> None:
     )
     assert ok_row.verdict == "passed"
     assert bad_row.verdict == "failed"
+    assert rb.verdict_exit_code("passed") == 0
+    assert rb.verdict_exit_code("failed") == 1
 
 
 def test_evaluate_absolute_p95() -> None:
@@ -132,8 +136,55 @@ def test_evaluate_absolute_p95() -> None:
     assert errored.verdict == "failed"
 
 
-def test_markdown_tables_render() -> None:
-    """Worker and service tables produce valid GFM Markdown."""
+def test_largest_payloads_match_r24_and_r43_bounds() -> None:
+    """Point 5: largest classify and similarity payloads fit R2.4 and R4.3 limits."""
+    images, labels = rb.build_largest_classify_payload()
+    assert len(images) == 1
+    assert 1_500_000 <= len(images[0]) <= rb.MAX_IMAGE_BYTES
+    w, h = struct.unpack(">II", images[0][16:24])
+    assert w == rb.LARGE_WIDTH
+    assert h == rb.LARGE_HEIGHT
+    assert w * h <= 16_000_000
+    assert len(labels) == 32
+    assert len(set(labels)) == 32
+    assert all(len(label) == 100 for label in labels)
+
+    sim_images = rb.build_largest_similarity_payload()
+    assert len(sim_images) == 17
+    total_size = sum(len(img) for img in sim_images)
+    assert 3_000_000 <= total_size <= rb.MAX_TOTAL_IMAGE_BYTES
+    for img in sim_images:
+        sw, sh = struct.unpack(">II", img[16:24])
+        assert sw == rb.LARGE_WIDTH
+        assert sh == rb.LARGE_HEIGHT
+
+
+def test_validate_worker_scores_rejects_bad_results() -> None:
+    """Point 6: wrong score count, non-finite or out-of-range scores must fail."""
+    rb.validate_worker_scores([0.1, 0.9], 2)
+    with pytest.raises(ValueError, match="Expected 2"):
+        rb.validate_worker_scores([0.5], 2)
+    with pytest.raises(ValueError, match="out of"):
+        rb.validate_worker_scores([1.2, 0.1], 2)
+    with pytest.raises(ValueError, match="out of"):
+        rb.validate_worker_scores([float("nan"), 0.1], 2)
+
+
+def test_evaluate_busy_stats_catches_failures_and_low_volume() -> None:
+    """Point 7: busy loop failures or fewer than 5 completed jobs fail the run."""
+    ok = rb.evaluate_busy_stats(rb.BusyStats(completed=5, failures=0))
+    too_few = rb.evaluate_busy_stats(rb.BusyStats(completed=4, failures=0))
+    had_err = rb.evaluate_busy_stats(
+        rb.BusyStats(completed=10, failures=1, errors=["HTTP 503"])
+    )
+    assert ok.verdict == "passed"
+    assert too_few.verdict == "failed"
+    assert had_err.verdict == "failed"
+    assert "HTTP 503" in had_err.note
+
+
+def test_markdown_tables_render_three_decimal_cpu() -> None:
+    """Worker table formats CPU s/job to 3 decimals and renders valid GFM."""
     w_table = rb.format_worker_table(
         [
             rb.WorkerRow(
@@ -143,35 +194,18 @@ def test_markdown_tables_render() -> None:
                 failures=0,
                 median_ms=12.3,
                 p95_ms=18.9,
-                cpu_sec_per_job=0.02,
+                cpu_sec_per_job=0.025,
                 peak_mem_mib=210.5,
                 mem_source="cgroup:memory.peak",
                 verdict="passed",
             )
         ]
     )
-    assert "| classify-4-small | 2 | 5 | 12.3 | 18.9 |" in w_table
-
-    s_table = rb.format_service_table(
-        [
-            rb.ServiceRow(
-                endpoint="/ready",
-                state="busy",
-                metric="p95",
-                value=4.2,
-                off_value=3.8,
-                diff_pct=None,
-                off_noise_pct=1.2,
-                tolerance="<100 ms",
-                verdict="passed",
-            )
-        ]
-    )
-    assert "| /ready | busy | p95 | 4.2 | 3.8 |" in s_table
+    assert "| classify-4-small | 2 | 5 | 12.3 | 18.9 | 0.025 | 210.5 |" in w_table
 
 
-def test_interleaved_discards_warmup() -> None:
-    """Interleaved runner executes states in turn and discards warmup rounds."""
+def test_interleaved_rotates_and_discards_warmup() -> None:
+    """Interleaved runner rotates state order each round and discards warmup."""
     order: list[str] = []
 
     async def fake_measure(state: rb.State) -> tuple[float | None, str | None]:
@@ -190,24 +224,30 @@ def test_interleaved_discards_warmup() -> None:
         "off",
         "busy",
         "unavailable",
-        "off",
         "busy",
         "unavailable",
         "off",
-        "busy",
         "unavailable",
+        "off",
+        "busy",
     ]
     assert res["off"].samples_ms == [10.0, 10.0]
     assert res["busy"].samples_ms == [10.0, 10.0]
 
 
-def test_local_mock_benchmark_runs_over_http() -> None:
-    """Local mock benchmark runs fixture server, load loop and timing without a browser."""
+def test_local_mock_benchmark_runs_over_real_http() -> None:
+    """Point 8: local benchmark starts 3 uvicorn processes and runs over real HTTP."""
     result = asyncio.run(
-        asyncio.wait_for(rb.run_local_mock_benchmark(rounds=3, warmup=1), timeout=30.0)
+        asyncio.wait_for(
+            rb.run_local_mock_benchmark(rounds=3, warmup=1, min_busy_jobs=5),
+            timeout=60.0,
+        )
     )
-    assert result["mode"] == "local-mock"
-    assert result["busy_recognition_requests"] >= 1
-    assert result["verdict"] == "passed"
+    assert result["mode"] == "service-http"
+    assert result["busy_recognition_completed"] >= 5
+    assert result["busy_recognition_failures"] == 0
+    assert result["verdict"] in {"passed", "not decidable"}
     assert "| /ready |" in result["table"]
     assert "| /v1 (http) |" in result["table"]
+    assert "| /v1/relay |" in result["table"]
+    assert "| /ready idle (busy) |" in result["table"]

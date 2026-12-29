@@ -1,8 +1,8 @@
 """
 Benchmark visual recognition worker and its effect on the core service.
 
-Measures worker latency, memory and CPU (R7.3) and core service latency
-across off, busy and unavailable states against R5.3 tolerances.
+Measures worker latency, start time, memory and CPU (R7.3) and core service
+latency across off, busy and unavailable states against R5.3 tolerances.
 """
 
 # ruff: noqa: INP001, T201
@@ -12,14 +12,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
+import io
 import json
 import math
+import os
 import random
-import statistics
+import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
+import zipfile
 import zlib
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -39,14 +44,32 @@ if str(ROOT) not in sys.path:
 Verdict = Literal["passed", "failed", "not decidable"]
 State = Literal["off", "busy", "unavailable"]
 
+EXIT_PASSED = 0
+EXIT_FAILED = 1
+EXIT_NOT_DECIDABLE = 3
+
 BUSY_MAX_INCREASE_PCT = 15.0
 UNAVAILABLE_MAX_DIFF_PCT = 5.0
 FAST_P95_LIMIT_MS = 100.0
 WORKER_MEM_LIMIT_MIB = 1024.0
 WORKER_MEM_MAX_PCT = 80.0
 WORKER_MEM_MAX_MIB = WORKER_MEM_LIMIT_MIB * (WORKER_MEM_MAX_PCT / 100.0)
-Z_95 = 1.96
-MIN_OFF_SAMPLES_FOR_NOISE = 2
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 4 * 1024 * 1024
+LARGE_WIDTH = 4000
+LARGE_HEIGHT = 3990
+MIN_SAMPLES_FOR_NOISE = 2
+MIN_BUSY_JOBS_DEFAULT = 5
+IDLE_WAIT_TIMEOUT_S = 10.0
+
+WORKER_CASES = (
+    "classify-4-small",
+    "classify-32-small",
+    "classify-32-large",
+    "similarity-1-small",
+    "similarity-16-small",
+    "similarity-16-large",
+)
 
 
 @dataclass(frozen=True)
@@ -106,6 +129,15 @@ class ServiceRow:
     note: str = ""
 
 
+@dataclass
+class BusyStats:
+    """Counters for background /v1/recognize load during busy turns."""
+
+    completed: int = 0
+    failures: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
 def percentile(values: Sequence[float], pct: float) -> float:
     """Compute a linearly interpolated percentile in [0, 100]."""
     if not values:
@@ -125,16 +157,31 @@ def percentile(values: Sequence[float], pct: float) -> float:
     return float(ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo))
 
 
-def off_spread_pct(off_samples: Sequence[float]) -> float | None:
-    """Return the 95% relative half-width (%) of off-vs-off noise."""
-    if len(off_samples) < MIN_OFF_SAMPLES_FOR_NOISE:
+def median_noise_pct(
+    samples: Sequence[float], *, seed: int = 0, resamples: int = 500
+) -> float | None:
+    """Return 95% bootstrap CI half-width (%) for the median of samples."""
+    n = len(samples)
+    if n < MIN_SAMPLES_FOR_NOISE:
         return None
-    med = percentile(off_samples, 50.0)
+    med = percentile(samples, 50.0)
     if med <= 0.0:
         return None
-    stdev = statistics.stdev(off_samples)
-    half_width = Z_95 * stdev / math.sqrt(len(off_samples))
-    return (half_width / med) * 100.0
+    if min(samples) == max(samples):
+        return 0.0
+    rng = random.Random(seed)  # noqa: S311
+    boots = [
+        percentile([samples[rng.randrange(n)] for _ in range(n)], 50.0)
+        for _ in range(resamples)
+    ]
+    lo = percentile(boots, 2.5)
+    hi = percentile(boots, 97.5)
+    return ((hi - lo) / 2.0 / med) * 100.0
+
+
+def off_spread_pct(off_samples: Sequence[float]) -> float | None:
+    """Return the 95% bootstrap relative half-width (%) of off-vs-off noise."""
+    return median_noise_pct(off_samples)
 
 
 def required_repetitions(
@@ -157,11 +204,12 @@ def evaluate_relative(
     tolerance_pct: float,
     symmetric: bool,
 ) -> ServiceRow:
-    """Evaluate a relative-tolerance row (busy <= +15% or unavailable +-5%)."""
+    """Evaluate a relative-tolerance row using combined bootstrap noise of both series."""
     tol_label = f"+/-{tolerance_pct:.0f}%" if symmetric else f"<=+{tolerance_pct:.0f}%"
     val = series.median_ms if metric == "median" else series.p95_ms
     off_val = off_series.median_ms if metric == "median" else off_series.p95_ms
-    noise = off_spread_pct(off_series.samples_ms)
+    off_noise = median_noise_pct(off_series.samples_ms)
+    cur_noise = median_noise_pct(series.samples_ms)
 
     if series.failures > 0 or off_series.failures > 0 or val is None or off_val is None:
         reasons: list[str] = []
@@ -178,15 +226,14 @@ def evaluate_relative(
             value=val,
             off_value=off_val,
             diff_pct=None,
-            off_noise_pct=noise,
+            off_noise_pct=off_noise,
             tolerance=tol_label,
             verdict="failed",
             note="; ".join(reasons),
         )
 
     diff = ((val - off_val) / off_val * 100.0) if off_val > 0.0 else 0.0
-    exceeded = abs(diff) > tolerance_pct if symmetric else diff > tolerance_pct
-    if exceeded:
+    if off_noise is None or cur_noise is None:
         return ServiceRow(
             endpoint=endpoint,
             state=state,
@@ -194,13 +241,28 @@ def evaluate_relative(
             value=val,
             off_value=off_val,
             diff_pct=diff,
-            off_noise_pct=noise,
+            off_noise_pct=off_noise,
+            tolerance=tol_label,
+            verdict="not decidable",
+            note="need >=2 samples per series to measure noise",
+        )
+
+    combined_noise = math.hypot(off_noise, cur_noise)
+    measure = abs(diff) if symmetric else diff
+    if measure - combined_noise > tolerance_pct:
+        return ServiceRow(
+            endpoint=endpoint,
+            state=state,
+            metric=metric,
+            value=val,
+            off_value=off_val,
+            diff_pct=diff,
+            off_noise_pct=off_noise,
             tolerance=tol_label,
             verdict="failed",
-            note=f"diff {diff:+.1f}% exceeds {tol_label}",
+            note=f"diff {diff:+.1f}% +/-{combined_noise:.1f}% exceeds {tol_label}",
         )
-
-    if noise is None:
+    if measure + combined_noise <= tolerance_pct:
         return ServiceRow(
             endpoint=endpoint,
             state=state,
@@ -208,27 +270,14 @@ def evaluate_relative(
             value=val,
             off_value=off_val,
             diff_pct=diff,
-            off_noise_pct=None,
+            off_noise_pct=off_noise,
             tolerance=tol_label,
-            verdict="not decidable",
-            note="need >=2 off samples to measure noise",
+            verdict="passed",
         )
 
-    if noise > tolerance_pct:
-        needed = required_repetitions(off_series.count, noise, tolerance_pct)
-        return ServiceRow(
-            endpoint=endpoint,
-            state=state,
-            metric=metric,
-            value=val,
-            off_value=off_val,
-            diff_pct=diff,
-            off_noise_pct=noise,
-            tolerance=tol_label,
-            verdict="not decidable",
-            note=f"noise {noise:.1f}% > {tolerance_pct:.0f}%; need ~{needed} reps",
-        )
-
+    needed = required_repetitions(
+        min(series.count, off_series.count), combined_noise, tolerance_pct
+    )
     return ServiceRow(
         endpoint=endpoint,
         state=state,
@@ -236,9 +285,13 @@ def evaluate_relative(
         value=val,
         off_value=off_val,
         diff_pct=diff,
-        off_noise_pct=noise,
+        off_noise_pct=off_noise,
         tolerance=tol_label,
-        verdict="passed",
+        verdict="not decidable",
+        note=(
+            f"diff {diff:+.1f}% with noise +/-{combined_noise:.1f}% "
+            f"(tol {tol_label}); need ~{needed} reps"
+        ),
     )
 
 
@@ -254,12 +307,10 @@ def evaluate_absolute_p95(
     tol_label = f"<{limit_ms:.0f} ms"
     val = series.p95_ms
     off_val = off_series.p95_ms if off_series else None
-    noise = off_spread_pct(off_series.samples_ms) if off_series else None
+    noise = median_noise_pct(off_series.samples_ms) if off_series else None
 
     if series.failures > 0 or val is None:
-        note = (
-            f"{series.failures} failed" if series.failures > 0 else "empty series"
-        )
+        note = f"{series.failures} failed" if series.failures > 0 else "empty series"
         return ServiceRow(
             endpoint=endpoint,
             state=state,
@@ -297,7 +348,7 @@ def evaluate_check(
     tolerance: str,
     note: str = "",
 ) -> ServiceRow:
-    """Build a pass/fail row for memory, restart or idle-slot checks."""
+    """Build a pass/fail row for memory, restart, busy-load or idle-slot checks."""
     return ServiceRow(
         endpoint=name,
         state="-",
@@ -326,10 +377,19 @@ def overall_verdict(
     return "passed"
 
 
-def _fmt_num(val: float | None, suffix: str = "") -> str:
+def verdict_exit_code(verdict: Verdict) -> int:
+    """Map run verdict to process exit code (0 passed, 1 failed, 3 not decidable)."""
+    if verdict == "passed":
+        return EXIT_PASSED
+    if verdict == "not decidable":
+        return EXIT_NOT_DECIDABLE
+    return EXIT_FAILED
+
+
+def _fmt_num(val: float | None, decimals: int = 1) -> str:
     if val is None:
         return "-"
-    return f"{val:.1f}{suffix}"
+    return f"{val:.{decimals}f}"
 
 
 def format_worker_table(rows: Sequence[WorkerRow]) -> str:
@@ -339,11 +399,13 @@ def format_worker_table(rows: Sequence[WorkerRow]) -> str:
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for r in rows:
-        samples_str = f"{r.samples}" if r.failures == 0 else f"{r.samples} ({r.failures} fail)"
+        samples_str = (
+            f"{r.samples}" if r.failures == 0 else f"{r.samples} ({r.failures} fail)"
+        )
         lines.append(
             f"| {r.case} | {r.threads} | {samples_str} "
             f"| {_fmt_num(r.median_ms)} | {_fmt_num(r.p95_ms)} "
-            f"| {_fmt_num(r.cpu_sec_per_job)} | {_fmt_num(r.peak_mem_mib)} "
+            f"| {_fmt_num(r.cpu_sec_per_job, decimals=3)} | {_fmt_num(r.peak_mem_mib)} "
             f"| {r.mem_source} | {r.verdict} |"
         )
     return "\n".join(lines)
@@ -367,37 +429,142 @@ def format_service_table(rows: Sequence[ServiceRow]) -> str:
     return "\n".join(lines)
 
 
-def make_synthetic_png(width: int, height: int, *, seed: int = 0) -> bytes:
-    """Generate a valid RGB PNG using only the Python standard library."""
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def make_synthetic_png(
+    width: int, height: int, *, seed: int = 0, random_rows: int | None = None
+) -> bytes:
+    """Generate a valid RGB PNG with plain rows plus optional random rows."""
     rng = random.Random(seed)  # noqa: S311
-    raw = bytearray()
+    n_random = height if random_rows is None else max(0, min(height, random_rows))
     row_bytes = width * 3
-    for _ in range(height):
-        raw.append(0)  # filter type None
-        raw.extend(rng.randbytes(row_bytes))
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
+    zero_row = b"\x00" + (b"\x00" * row_bytes)
+    comp = zlib.compressobj(level=6)
+    chunks = [
+        comp.compress(b"\x00" + rng.randbytes(row_bytes)) for _ in range(n_random)
+    ]
+    chunks.extend(comp.compress(zero_row) for _ in range(height - n_random))
+    chunks.append(comp.flush())
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    idat = zlib.compress(bytes(raw), level=1)
     return (
         b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", idat)
-        + chunk(b"IEND", b"")
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", b"".join(chunks))
+        + _png_chunk(b"IEND", b"")
     )
+
+
+def make_sized_png(
+    width: int,
+    height: int,
+    *,
+    target_bytes: int,
+    max_bytes: int,
+    seed: int = 0,
+) -> bytes:
+    """Generate a valid RGB PNG near target_bytes and strictly <= max_bytes."""
+    row_bytes = width * 3
+    base = make_synthetic_png(width, height, seed=seed, random_rows=0)
+    if len(base) >= target_bytes:
+        return base
+    est_rows = max(1, (target_bytes - len(base)) // max(row_bytes, 1))
+    est_rows = min(est_rows, height)
+    png = make_synthetic_png(width, height, seed=seed, random_rows=est_rows)
+    while len(png) > max_bytes and est_rows > 0:
+        est_rows = max(0, est_rows - max(1, (len(png) - max_bytes) // row_bytes + 1))
+        png = make_synthetic_png(width, height, seed=seed, random_rows=est_rows)
+    return png
+
+
+def build_largest_classify_payload() -> tuple[list[bytes], list[str]]:
+    """Build largest allowed classify request: ~16 MP, <2 MiB, 32 x 100-char labels."""
+    image = make_sized_png(
+        LARGE_WIDTH,
+        LARGE_HEIGHT,
+        target_bytes=int(MAX_IMAGE_BYTES * 0.94),
+        max_bytes=MAX_IMAGE_BYTES - 1024,
+        seed=101,
+    )
+    labels = [f"label-{i:02d}-" + ("x" * (100 - len(f"label-{i:02d}-"))) for i in range(32)]
+    return [image], labels
+
+
+def build_largest_similarity_payload() -> list[bytes]:
+    """Build largest allowed similarity request: 17 x ~16 MP PNGs, <4 MiB total."""
+    per_image_cap = (MAX_TOTAL_IMAGE_BYTES - 16 * 1024) // 17
+    per_image_target = int(per_image_cap * 0.95)
+    return [
+        make_sized_png(
+            LARGE_WIDTH,
+            LARGE_HEIGHT,
+            target_bytes=per_image_target,
+            max_bytes=per_image_cap,
+            seed=200 + i,
+        )
+        for i in range(17)
+    ]
+
+
+def build_small_epub() -> bytes:
+    """Build a minimal valid EPUB archive matching src/epub.py checks."""
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr(
+            "META-INF/container.xml",
+            '<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+            'version="1.0"><rootfiles><rootfile full-path="book.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        archive.writestr(
+            "book.opf",
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" '
+            'unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:title>Fixture</dc:title><dc:identifier id="id">fixture</dc:identifier>'
+            "<dc:language>en</dc:language></metadata><manifest>"
+            '<item id="p" href="p.xhtml" media-type="application/xhtml+xml"/></manifest>'
+            '<spine><itemref idref="p"/></spine></package>',
+        )
+        archive.writestr(
+            "p.xhtml",
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Fixture</title>'
+            "</head><body>Fixture</body></html>",
+        )
+    return stream.getvalue()
+
+
+_SMALL_EPUB_BYTES = build_small_epub()
 
 
 class _FixtureHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args: object) -> None:
         pass
 
+    def _reply(self, body: bytes, ctype: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:
         if self.path == "/json":
-            body = b'{"ok":true}'
-            ctype = "application/json"
+            self._reply(b'{"ok":true}', "application/json")
+        elif self.path == "/relay":
+            self._reply(b"relay-fixture-ok", "text/plain; charset=utf-8")
+        elif self.path == "/book/bench/edition.html":
+            html = (
+                b"<!doctype html><html><body>"
+                b'<a class="addDownloadedBook" href="/dl/sample">Download</a>'
+                b"</body></html>"
+            )
+            self._reply(html, "text/html; charset=utf-8")
+        elif self.path == "/dl/sample":
+            self._reply(_SMALL_EPUB_BYTES, "application/epub+zip")
         else:
             body = (
                 b"<!doctype html><html><head><title>Fixture</title></head>"
@@ -405,28 +572,29 @@ class _FixtureHandler(BaseHTTPRequestHandler):
                 b"<p>Local benchmark fixture content for offline measurement.</p>"
                 b"</article></body></html>"
             )
-            ctype = "text/html; charset=utf-8"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+            self._reply(body, "text/html; charset=utf-8")
 
 
 class LocalFixtureServer:
-    """Loopback HTTP server serving deterministic HTML and JSON fixtures."""
+    """Loopback HTTP server serving HTML, JSON, relay and EPUB fixtures."""
 
-    def __init__(self) -> None:
-        """Bind an ephemeral loopback port."""
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _FixtureHandler)
+    def __init__(self, port: int = 0) -> None:
+        """Bind a loopback port (0 for ephemeral)."""
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), _FixtureHandler)
+        self._server.daemon_threads = True
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True
         )
 
     @property
+    def port(self) -> int:
+        """Listening TCP port."""
+        return int(self._server.server_port)
+
+    @property
     def base_url(self) -> str:
         """Base URL of the local fixture server."""
-        return f"http://127.0.0.1:{self._server.server_port}"
+        return f"http://127.0.0.1:{self.port}"
 
     def __enter__(self) -> Self:
         """Start the fixture server thread."""
@@ -440,70 +608,63 @@ class LocalFixtureServer:
         self._thread.join(timeout=5.0)
 
 
-async def time_call(
-    fn: Callable[[], Awaitable[None]],
-) -> tuple[float | None, str | None]:
-    """Time one async call; return (elapsed_ms, None) or (None, error)."""
+def validate_worker_scores(scores: Sequence[object], expected_count: int) -> None:
+    """Raise ValueError if worker scores have wrong length or non-finite values."""
+    if len(scores) != expected_count:
+        msg = f"Expected {expected_count} scores, got {len(scores)}"
+        raise ValueError(msg)
+    for item in scores:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            msg = "Non-numeric score returned by worker"
+            raise TypeError(msg)
+        val = float(item)
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            msg = f"Score out of [0, 1] range: {val}"
+            raise ValueError(msg)
+
+
+async def wait_worker_ready(worker_address: str, timeout_s: float = 90.0) -> float:
+    """Poll worker probe until state == 'ready' within timeout_s; return elapsed ms."""
+    from src.recognition.worker_client import WorkerClient  # noqa: PLC0415
+
+    client = WorkerClient(worker_address)
     start = time.perf_counter()
+    deadline = start + timeout_s
     try:
-        await fn()
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
-    return (time.perf_counter() - start) * 1000.0, None
+        while time.perf_counter() < deadline:
+            remaining = max(0.2, min(1.0, deadline - time.perf_counter()))
+            try:
+                probe = await client.probe(budget=remaining)
+                if probe.state == "ready":
+                    return (time.perf_counter() - start) * 1000.0
+            except Exception:  # noqa: S110
+                pass
+            await asyncio.sleep(0.1)
+    finally:
+        await client.close()
+    msg = f"Worker did not become ready within {timeout_s:.1f}s"
+    raise TimeoutError(msg)
 
 
-async def run_interleaved(
-    *,
-    states: Sequence[State],
-    rounds: int,
-    warmup: int,
-    measure_fn: Callable[[State], Awaitable[tuple[float | None, str | None]]],
-) -> dict[State, SeriesSummary]:
-    """Run states in interleaved rounds, discarding the first warmup calls per state."""
-    samples: dict[State, list[float]] = {s: [] for s in states}
-    failures: dict[State, int] = dict.fromkeys(states, 0)
-    errors: dict[State, list[str]] = {s: [] for s in states}
-
-    for r in range(warmup + rounds):
-        for state in states:
-            elapsed, err = await measure_fn(state)
-            if r < warmup:
-                continue
-            if err is not None or elapsed is None:
-                failures[state] += 1
-                if err is not None:
-                    errors[state].append(err)
-            else:
-                samples[state].append(elapsed)
-
-    return {
-        s: SeriesSummary(
-            samples_ms=samples[s], failures=failures[s], errors=errors[s]
-        )
-        for s in states
-    }
-
-
-async def _busy_loop(
-    client: httpx.AsyncClient,
-    payload: dict[str, Any],
-    stop: asyncio.Event,
-) -> int:
-    """Send back-to-back /v1/recognize requests until stop is set."""
-    completed = 0
-    while not stop.is_set():
-        try:
-            resp = await client.post(
-                "/v1/recognize",
-                json=payload,
-                headers={"X-Timeout-Ms": "15000"},
-                timeout=20.0,
-            )
-            if resp.status_code == 200:  # noqa: PLR2004
-                completed += 1
-        except Exception:
-            await asyncio.sleep(0.05)
-    return completed
+def _prepare_worker_case(case: str) -> tuple[str, list[bytes], list[str], int]:
+    """Generate inputs for one worker benchmark case before timing."""
+    small_png = make_synthetic_png(64, 64, seed=1)
+    if case == "classify-4-small":
+        return "classify", [small_png], [f"l{i}" for i in range(4)], 4
+    if case == "classify-32-small":
+        return "classify", [small_png], [f"l{i}" for i in range(32)], 32
+    if case == "classify-32-large":
+        images, labels = build_largest_classify_payload()
+        return "classify", images, labels, len(labels)
+    if case == "similarity-1-small":
+        return "similarity", [small_png, small_png], [], 1
+    if case == "similarity-16-small":
+        return "similarity", [small_png] + [small_png] * 16, [], 16
+    if case == "similarity-16-large":
+        images = build_largest_similarity_payload()
+        return "similarity", images, [], 16
+    msg = f"Unknown worker case: {case}"
+    raise ValueError(msg)
 
 
 async def measure_worker_cases(
@@ -512,6 +673,7 @@ async def measure_worker_cases(
     threads: int,
     reps: int,
     warmup: int = 1,
+    cases: Sequence[str] = WORKER_CASES,
     peak_mem_mib: float | None = None,
     mem_source: str = "unavailable",
     cpu_sec_per_job: float | None = None,
@@ -520,44 +682,18 @@ async def measure_worker_cases(
     from src.http_policy import Deadline  # noqa: PLC0415
     from src.recognition.worker_client import WorkerClient  # noqa: PLC0415
 
-    small_png = make_synthetic_png(64, 64, seed=1)
-    large_single_png = make_synthetic_png(768, 768, seed=2)
-    large_cand_png = make_synthetic_png(256, 256, seed=3)
-
-    cases: list[tuple[str, str, list[bytes], list[str]]] = [
-        ("classify-4-small", "classify", [small_png], [f"l{i}" for i in range(4)]),
-        ("classify-32-small", "classify", [small_png], [f"l{i}" for i in range(32)]),
-        (
-            "classify-32-large",
-            "classify",
-            [large_single_png],
-            [f"l{i}" for i in range(32)],
-        ),
-        ("similarity-1-small", "similarity", [small_png, small_png], []),
-        (
-            "similarity-16-small",
-            "similarity",
-            [small_png] + [small_png] * 16,
-            [],
-        ),
-        (
-            "similarity-16-large",
-            "similarity",
-            [large_cand_png] + [large_cand_png] * 16,
-            [],
-        ),
-    ]
-
+    prepared = [(name, *_prepare_worker_case(name)) for name in cases]
     client = WorkerClient(worker_address)
     rows: list[WorkerRow] = []
     try:
-        for name, task, images, labels in cases:
+        for name, task, images, labels, expected in prepared:
             samples: list[float] = []
             failures = 0
             for idx in range(warmup + reps):
                 start = time.perf_counter()
                 try:
-                    await client.recognize(task, images, labels, Deadline(30.0))
+                    res = await client.recognize(task, images, labels, Deadline(60.0))
+                    validate_worker_scores(res.scores, expected)
                 except Exception:
                     if idx >= warmup:
                         failures += 1
@@ -588,185 +724,628 @@ async def measure_worker_cases(
     return rows
 
 
-def _build_mock_app(state: State) -> tuple[Any, Any]:
-    """Create a FastAPI app configured for off, busy or unavailable mock state."""
-    from fastapi import FastAPI  # noqa: PLC0415
-
-    from src.endpoints import router as core_router  # noqa: PLC0415
-    from src.endpoints import set_recognition_probe  # noqa: PLC0415
-    from src.recognition.api import build_router  # noqa: PLC0415
-    from src.recognition.mock import MockBackend  # noqa: PLC0415
-    from src.recognition.service import RecognitionService  # noqa: PLC0415
-
-    sub = FastAPI()
-    sub.include_router(core_router)
-    if state == "off":
-        set_recognition_probe(None)
-        return sub, None
-    backend = MockBackend(state="ready" if state == "busy" else "unavailable")
-    svc = RecognitionService(backend, queue_limit=4)
-    sub.include_router(build_router(svc))
-    return sub, svc
+async def time_call(
+    fn: Callable[[], Awaitable[None]],
+) -> tuple[float | None, str | None]:
+    """Time one async call; return (elapsed_ms, None) or (None, error)."""
+    start = time.perf_counter()
+    try:
+        await fn()
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return (time.perf_counter() - start) * 1000.0, None
 
 
-async def _check_status(resp: httpx.Response) -> None:
+def rotated_states(states: Sequence[State], round_idx: int) -> tuple[State, ...]:
+    """Rotate state order each round so host drift does not favour one state."""
+    if not states:
+        return ()
+    shift = round_idx % len(states)
+    return tuple(states[shift:]) + tuple(states[:shift])
+
+
+async def run_interleaved(
+    *,
+    states: Sequence[State],
+    rounds: int,
+    warmup: int,
+    measure_fn: Callable[[State], Awaitable[tuple[float | None, str | None]]],
+) -> dict[State, SeriesSummary]:
+    """Run states in rotating interleaved rounds, discarding warmup calls per state."""
+    samples: dict[State, list[float]] = {s: [] for s in states}
+    failures: dict[State, int] = dict.fromkeys(states, 0)
+    errors: dict[State, list[str]] = {s: [] for s in states}
+
+    for r in range(warmup + rounds):
+        for state in rotated_states(states, r):
+            elapsed, err = await measure_fn(state)
+            if r < warmup:
+                continue
+            if err is not None or elapsed is None:
+                failures[state] += 1
+                if err is not None:
+                    errors[state].append(err)
+            else:
+                samples[state].append(elapsed)
+
+    return {
+        s: SeriesSummary(
+            samples_ms=samples[s], failures=failures[s], errors=errors[s]
+        )
+        for s in states
+    }
+
+
+async def _busy_loop(
+    client: httpx.AsyncClient,
+    payload: dict[str, Any],
+    stop: asyncio.Event,
+    started: asyncio.Event,
+    stats: BusyStats,
+) -> None:
+    """Send back-to-back /v1/recognize requests until stop is set, counting failures."""
+    while not stop.is_set():
+        started.set()
+        try:
+            resp = await client.post(
+                "/v1/recognize",
+                json=payload,
+                headers={"X-Timeout-Ms": "15000"},
+                timeout=20.0,
+            )
+            if resp.status_code == 200:  # noqa: PLR2004
+                body = resp.json()
+                if body.get("outcome") in {"recognized", "uncertain"}:
+                    stats.completed += 1
+                else:
+                    stats.failures += 1
+                    stats.errors.append(f"unexpected outcome: {body.get('outcome')}")
+            else:
+                stats.failures += 1
+                stats.errors.append(f"HTTP {resp.status_code}")
+        except Exception as exc:
+            if not stop.is_set():
+                stats.failures += 1
+                stats.errors.append(f"{type(exc).__name__}: {exc}")
+            await asyncio.sleep(0.05)
+
+
+async def _wait_until_busy(
+    client: httpx.AsyncClient,
+    started: asyncio.Event,
+    stats: BusyStats,
+    timeout_s: float = 5.0,
+) -> None:
+    """Wait until background load is actively hitting the worker or completed a job."""
+    deadline = time.perf_counter() + timeout_s
+    await asyncio.wait_for(started.wait(), timeout=timeout_s)
+    initial_done = stats.completed
+    while time.perf_counter() < deadline:
+        if stats.completed > initial_done:
+            return
+        with contextlib.suppress(Exception):
+            resp = await client.get("/ready", timeout=2.0)
+            if resp.status_code == 200:  # noqa: PLR2004
+                rec = resp.json().get("recognition") or {}
+                if rec.get("active", 0) >= 1:
+                    return
+        await asyncio.sleep(0.02)
+
+
+async def wait_busy_idle(
+    client: httpx.AsyncClient, timeout_s: float = IDLE_WAIT_TIMEOUT_S
+) -> tuple[bool, str]:
+    """Poll /ready until active == 0 and queued == 0 across all subsystems."""
+    deadline = time.perf_counter() + timeout_s
+    last_state = "no /ready response"
+    while time.perf_counter() < deadline:
+        try:
+            resp = await client.get("/ready", timeout=2.0)
+            if resp.status_code == 200:  # noqa: PLR2004
+                data = resp.json()
+                browser = data.get("browser", {})
+                http = data.get("http", {})
+                relay = data.get("relay", {})
+                rec = data.get("recognition") or {}
+                busy_counts = (
+                    int(bool(browser.get("active"))),
+                    int(browser.get("queued", 0)),
+                    int(http.get("active", 0)),
+                    int(http.get("queued", 0)),
+                    int(relay.get("active", 0)),
+                    int(relay.get("queued", 0)),
+                    int(rec.get("active", 0)),
+                    int(rec.get("queued", 0)),
+                )
+                last_state = f"counts={busy_counts}"
+                if sum(busy_counts) == 0:
+                    return True, "all active=0 queued=0"
+        except Exception as exc:
+            last_state = f"{type(exc).__name__}: {exc}"
+        await asyncio.sleep(0.1)
+    return False, f"not idle after {timeout_s:.0f}s ({last_state})"
+
+
+def evaluate_busy_stats(
+    stats: BusyStats, *, min_completed: int = MIN_BUSY_JOBS_DEFAULT
+) -> ServiceRow:
+    """Check that busy load had zero failures and at least min_completed jobs."""
+    passed = stats.failures == 0 and stats.completed >= min_completed
+    if stats.failures > 0:
+        sample_err = stats.errors[0] if stats.errors else "unknown"
+        note = f"{stats.failures} failures (e.g. {sample_err}); completed={stats.completed}"
+    elif stats.completed < min_completed:
+        note = f"only {stats.completed} completed (< {min_completed})"
+    else:
+        note = f"{stats.completed} completed, 0 failed"
+    return evaluate_check(
+        name="busy load (/v1/recognize)",
+        value=float(stats.completed),
+        passed=passed,
+        tolerance=f">={min_completed} ok, 0 fail",
+        note=note,
+    )
+
+
+async def _check_status_get(client: httpx.AsyncClient, path: str) -> None:
+    resp = await client.get(path, timeout=5.0)
     if resp.status_code != 200:  # noqa: PLR2004
         msg = f"HTTP {resp.status_code}"
         raise RuntimeError(msg)
 
 
-async def run_local_mock_benchmark(rounds: int = 5, warmup: int = 1) -> dict[str, Any]:
-    """Run the fixture server, load loop and timing locally against MockBackend."""
-    small_png = make_synthetic_png(32, 32, seed=7)
+async def _check_status_post(
+    client: httpx.AsyncClient,
+    path: str,
+    payload: dict[str, Any],
+    *,
+    budget_s: float = 30.0,
+) -> None:
+    resp = await client.post(path, json=payload, timeout=budget_s)
+    if resp.status_code != 200:  # noqa: PLR2004
+        msg = f"HTTP {resp.status_code}"
+        raise RuntimeError(msg)
+
+
+def _endpoint_specs(
+    fixture_url: str, suite: Literal["http", "browser", "all"]
+) -> list[tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]]:
+    """Return (name, is_fast_p95, call_fn) for the requested service suite."""
+    http_specs: list[tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]] = [
+        ("/ready", True, lambda c: _check_status_get(c, "/ready")),
+        (
+            "/v1 (http)",
+            True,
+            lambda c: _check_status_post(
+                c,
+                "/v1",
+                {"url": f"{fixture_url}/json", "transport": "http", "maxTimeout": 30},
+                budget_s=35.0,
+            ),
+        ),
+        (
+            "/v1/relay",
+            True,
+            lambda c: _check_status_post(
+                c,
+                "/v1/relay",
+                {"url": f"{fixture_url}/relay", "maxTimeout": 30000},
+                budget_s=35.0,
+            ),
+        ),
+    ]
+    browser_specs: list[
+        tuple[str, bool, Callable[[httpx.AsyncClient], Awaitable[None]]]
+    ] = [
+        (
+            "/v1 (browser)",
+            False,
+            lambda c: _check_status_post(
+                c,
+                "/v1",
+                {"url": f"{fixture_url}/page", "transport": "browser", "maxTimeout": 60},
+                budget_s=65.0,
+            ),
+        ),
+        (
+            "/v1/epub",
+            False,
+            lambda c: _check_status_post(
+                c,
+                "/v1/epub",
+                {"url": f"{fixture_url}/book/bench/edition.html", "maxTimeout": 60000},
+                budget_s=65.0,
+            ),
+        ),
+        (
+            "/load",
+            False,
+            lambda c: _check_status_post(
+                c,
+                "/load",
+                {"urls": [f"{fixture_url}/article"]},
+                budget_s=65.0,
+            ),
+        ),
+    ]
+    if suite == "http":
+        return http_specs
+    if suite == "browser":
+        return browser_specs
+    return http_specs + browser_specs
+
+
+async def _measure_with_optional_busy(
+    *,
+    state: State,
+    client: httpx.AsyncClient,
+    busy_client: httpx.AsyncClient,
+    rec_payload: dict[str, Any],
+    busy_stats: BusyStats,
+    call_fn: Callable[[httpx.AsyncClient], Awaitable[None]],
+) -> tuple[float | None, str | None]:
+    """Run one timed call, keeping the worker busy ONLY during a busy turn."""
+    if state != "busy":
+        return await time_call(lambda: call_fn(client))
+
+    stop = asyncio.Event()
+    started = asyncio.Event()
+    workers = [
+        asyncio.create_task(
+            _busy_loop(busy_client, rec_payload, stop, started, busy_stats)
+        )
+        for _ in range(2)
+    ]
+    try:
+        await _wait_until_busy(busy_client, started, busy_stats)
+        return await time_call(lambda: call_fn(client))
+    finally:
+        stop.set()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def run_service_benchmark(
+    *,
+    urls: dict[State, str],
+    fixture_url: str,
+    suite: Literal["http", "browser", "all"],
+    rounds: int = 3,
+    warmup: int = 1,
+    min_busy_jobs: int = MIN_BUSY_JOBS_DEFAULT,
+    restarts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Measure core service endpoints over HTTP across off, busy and unavailable."""
+    small_png = make_synthetic_png(64, 64, seed=7)
     rec_payload = {
         "task": "classify",
         "image": base64.b64encode(small_png).decode("ascii"),
         "labels": ["a", "b", "c", "d"],
     }
+    busy_stats = BusyStats()
+    specs = _endpoint_specs(fixture_url, suite)
+    rows: list[ServiceRow] = []
 
-    with LocalFixtureServer() as fixture:
-        app_off, _ = _build_mock_app("off")
-        app_busy, svc_busy = _build_mock_app("busy")
-        app_unavail, svc_unavail = _build_mock_app("unavailable")
-        clients: dict[State, httpx.AsyncClient] = {
-            "off": httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app_off),
-                base_url="http://bench-off",
-            ),
-            "busy": httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app_busy),
-                base_url="http://bench-busy",
-            ),
-            "unavailable": httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app_unavail),
-                base_url="http://bench-unavail",
-            ),
-        }
+    clients = {
+        state: httpx.AsyncClient(base_url=url, trust_env=False)
+        for state, url in urls.items()
+    }
+    try:
+        for name, is_fast, call_fn in specs:
 
-        stop_busy = asyncio.Event()
-        busy_task = asyncio.create_task(
-            _busy_loop(clients["busy"], rec_payload, stop_busy)
-        )
-        try:
-            async def call_ready(state: State) -> tuple[float | None, str | None]:
-                return await time_call(
-                    lambda: _check_status_get(clients[state], "/ready")
+            async def _measure(
+                state: State,
+                fn: Callable[[httpx.AsyncClient], Awaitable[None]] = call_fn,
+            ) -> tuple[float | None, str | None]:
+                return await _measure_with_optional_busy(
+                    state=state,
+                    client=clients[state],
+                    busy_client=clients["busy"],
+                    rec_payload=rec_payload,
+                    busy_stats=busy_stats,
+                    call_fn=fn,
                 )
 
-            async def call_v1_http(state: State) -> tuple[float | None, str | None]:
-                return await time_call(
-                    lambda: _check_status_post(
-                        clients[state],
-                        "/v1",
-                        {
-                            "url": f"{fixture.base_url}/json",
-                            "transport": "http",
-                            "maxTimeout": 30,
-                        },
+            results = await run_interleaved(
+                states=("off", "busy", "unavailable"),
+                rounds=rounds,
+                warmup=warmup,
+                measure_fn=_measure,
+            )
+            if is_fast:
+                rows.extend(
+                    evaluate_absolute_p95(
+                        endpoint=name,
+                        state=state,
+                        series=results[state],
+                        off_series=results["off"],
+                    )
+                    for state in ("off", "busy", "unavailable")
+                )
+                rows.append(
+                    evaluate_relative(
+                        endpoint=name,
+                        state="unavailable",
+                        metric="median",
+                        series=results["unavailable"],
+                        off_series=results["off"],
+                        tolerance_pct=UNAVAILABLE_MAX_DIFF_PCT,
+                        symmetric=True,
+                    )
+                )
+            else:
+                rows.append(
+                    evaluate_relative(
+                        endpoint=name,
+                        state="busy",
+                        metric="median",
+                        series=results["busy"],
+                        off_series=results["off"],
+                        tolerance_pct=BUSY_MAX_INCREASE_PCT,
+                        symmetric=False,
+                    )
+                )
+                rows.append(
+                    evaluate_relative(
+                        endpoint=name,
+                        state="unavailable",
+                        metric="median",
+                        series=results["unavailable"],
+                        off_series=results["off"],
+                        tolerance_pct=UNAVAILABLE_MAX_DIFF_PCT,
+                        symmetric=True,
                     )
                 )
 
-            ready_res = await run_interleaved(
-                states=("off", "busy", "unavailable"),
-                rounds=rounds,
-                warmup=warmup,
-                measure_fn=call_ready,
-            )
-            http_res = await run_interleaved(
-                states=("off", "busy", "unavailable"),
-                rounds=rounds,
-                warmup=warmup,
-                measure_fn=call_v1_http,
-            )
-        finally:
-            stop_busy.set()
-            busy_completed = await busy_task
-            for svc in (svc_busy, svc_unavail):
-                if svc is not None:
-                    await svc.close()
-            for client in clients.values():
-                await client.aclose()
+        idle_ok, idle_note = await wait_busy_idle(clients["busy"])
+    finally:
+        for client in clients.values():
+            await client.aclose()
 
-    rows = [
-        row
-        for state in ("off", "busy", "unavailable")
-        for row in (
-            evaluate_absolute_p95(
-                endpoint="/ready",
-                state=state,
-                series=ready_res[state],
-                off_series=ready_res["off"],
-            ),
-            evaluate_absolute_p95(
-                endpoint="/v1 (http)",
-                state=state,
-                series=http_res[state],
-                off_series=http_res["off"],
-            ),
+    rows.append(evaluate_busy_stats(busy_stats, min_completed=min_busy_jobs))
+    rows.append(
+        evaluate_check(
+            name="/ready idle (busy)",
+            value=0.0 if idle_ok else 1.0,
+            passed=idle_ok,
+            tolerance="active=0, queued=0 <=10s",
+            note=idle_note,
         )
-    ]
+    )
+    if restarts:
+        for cname, count in restarts.items():
+            rows.append(
+                evaluate_check(
+                    name=f"restarts ({cname})",
+                    value=float(count),
+                    passed=count == 0,
+                    tolerance="0",
+                    note="" if count == 0 else f"RestartCount={count}",
+                )
+            )
+
     verdict = overall_verdict([], rows)
     return {
-        "mode": "local-mock",
-        "busy_recognition_requests": busy_completed,
+        "mode": f"service-{suite}",
+        "busy_recognition_completed": busy_stats.completed,
+        "busy_recognition_failures": busy_stats.failures,
         "verdict": verdict,
         "service_rows": [asdict(r) for r in rows],
         "table": format_service_table(rows),
     }
 
 
-async def _check_status_get(client: httpx.AsyncClient, path: str) -> None:
-    await _check_status(await client.get(path, timeout=5.0))
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
-async def _check_status_post(
-    client: httpx.AsyncClient, path: str, payload: dict[str, Any]
-) -> None:
-    await _check_status(await client.post(path, json=payload, timeout=15.0))
+async def _wait_http_ready(url: str, timeout_s: float = 25.0) -> None:
+    deadline = time.perf_counter() + timeout_s
+    async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+        while time.perf_counter() < deadline:
+            with contextlib.suppress(Exception):
+                resp = await client.get("/ready", timeout=2.0)
+                if resp.status_code == 200:  # noqa: PLR2004
+                    return
+            await asyncio.sleep(0.1)
+    msg = f"Service at {url} did not become ready within {timeout_s:.1f}s"
+    raise TimeoutError(msg)
+
+
+def _terminate_processes(procs: Sequence[subprocess.Popen[Any]]) -> None:
+    for proc in procs:
+        if proc.poll() is None:
+            proc.terminate()
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+
+def _spawn_local_services(
+    env_map: dict[State, dict[str, str]],
+) -> list[subprocess.Popen[Any]]:
+    script = str(Path(__file__).resolve())
+    return [
+        subprocess.Popen(  # noqa: S603
+            [sys.executable, script, "--serve"],
+            env=env_map[state],
+            cwd=str(ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for state in ("off", "busy", "unavailable")
+    ]
+
+
+async def run_local_mock_benchmark(
+    rounds: int = 5, warmup: int = 1, min_busy_jobs: int = MIN_BUSY_JOBS_DEFAULT
+) -> dict[str, Any]:
+    """Start 3 real uvicorn processes on loopback and run the HTTP service driver."""
+    ports: dict[State, int] = {
+        "off": _free_loopback_port(),
+        "busy": _free_loopback_port(),
+        "unavailable": _free_loopback_port(),
+    }
+    closed_worker_port = _free_loopback_port()
+    procs: list[subprocess.Popen[Any]] = []
+    try:
+        with LocalFixtureServer() as fixture:
+            base_env = os.environ.copy()
+            base_env["HOST"] = "127.0.0.1"
+            base_env["BYPARR_EPUB_ORIGIN"] = fixture.base_url
+            base_env["LOG_LEVEL"] = "WARNING"
+
+            env_map: dict[State, dict[str, str]] = {
+                "off": base_env | {"PORT": str(ports["off"]), "RECOGNITION_BACKEND": "off"},
+                "busy": base_env
+                | {"PORT": str(ports["busy"]), "RECOGNITION_BACKEND": "mock"},
+                "unavailable": base_env
+                | {
+                    "PORT": str(ports["unavailable"]),
+                    "RECOGNITION_BACKEND": "worker",
+                    "RECOGNITION_ADDRESS": f"tcp:127.0.0.1:{closed_worker_port}",
+                },
+            }
+            procs = _spawn_local_services(env_map)
+
+            urls = {s: f"http://127.0.0.1:{p}" for s, p in ports.items()}
+            await asyncio.gather(*(_wait_http_ready(u) for u in urls.values()))
+            return await run_service_benchmark(
+                urls=urls,
+                fixture_url=fixture.base_url,
+                suite="http",
+                rounds=rounds,
+                warmup=warmup,
+                min_busy_jobs=min_busy_jobs,
+            )
+    finally:
+        _terminate_processes(procs)
+
+
+def _serve_main(offline_browser_binary: Path | None) -> int:
+    """Run main.run_server() with loopback relay allowance for benchmark fixtures."""
+    import main as byparr_main  # noqa: PLC0415
+    from src import relay  # noqa: PLC0415
+
+    orig_public = relay.public_addresses
+
+    async def _allow_loopback(host: str, port: int) -> list[str]:
+        if host == "127.0.0.1":
+            return ["127.0.0.1"]
+        return await orig_public(host, port)
+
+    relay.public_addresses = _allow_loopback  # type: ignore[assignment]
+    if offline_browser_binary is not None:
+        sys.path.insert(0, str(ROOT / "tools"))
+        from offline_browser import offline_browser  # noqa: PLC0415
+
+        with offline_browser(offline_browser_binary):
+            byparr_main.run_server()
+    else:
+        byparr_main.run_server()
+    return 0
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serve", action="store_true")
+    parser.add_argument("--offline-browser-binary", type=Path, default=None)
     parser.add_argument(
         "--part",
-        choices=("local-mock", "worker", "service-http"),
+        choices=("local-mock", "wait-ready", "worker", "format-worker", "service"),
         default="local-mock",
     )
     parser.add_argument("--worker-address", default="unix:/run/byparr-recognition/worker.sock")
+    parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--case", choices=WORKER_CASES, default=None)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--peak-mem-mib", type=float, default=None)
     parser.add_argument("--mem-source", default="unavailable")
     parser.add_argument("--cpu-sec-per-job", type=float, default=None)
+    parser.add_argument("--start-time-ms", type=float, default=None)
+    parser.add_argument("--input-file", type=Path, default=None)
+    parser.add_argument("--restarts", type=int, default=0)
+    parser.add_argument("--url-off", default="http://127.0.0.1:18191")
+    parser.add_argument("--url-busy", default="http://127.0.0.1:18192")
+    parser.add_argument("--url-unavailable", default="http://127.0.0.1:18193")
+    parser.add_argument("--fixture-port", type=int, default=18190)
+    parser.add_argument("--suite", choices=("http", "browser", "all"), default="all")
+    parser.add_argument("--min-busy-jobs", type=int, default=MIN_BUSY_JOBS_DEFAULT)
+    parser.add_argument("--restarts-json", default=None)
     parser.add_argument("--json", action="store_true", dest="as_json")
     return parser.parse_args(argv)
+
+
+def _handle_format_worker(args: argparse.Namespace) -> int:
+    raw = json.loads(args.input_file.read_text(encoding="utf-8"))
+    worker_rows = [WorkerRow(**item) for item in raw]
+    checks: list[ServiceRow] = []
+    if args.start_time_ms is not None:
+        checks.append(
+            evaluate_check(
+                name="worker start time (ms)",
+                value=args.start_time_ms,
+                passed=args.start_time_ms <= args.timeout * 1000.0,
+                tolerance=f"<={args.timeout:.0f} s",
+            )
+        )
+    if args.peak_mem_mib is not None:
+        checks.append(
+            evaluate_check(
+                name=f"worker peak memory ({args.mem_source})",
+                value=args.peak_mem_mib,
+                passed=args.peak_mem_mib < WORKER_MEM_MAX_MIB,
+                tolerance=f"<{WORKER_MEM_MAX_MIB:.1f} MiB (80% of 1 GiB)",
+            )
+        )
+    checks.append(
+        evaluate_check(
+            name="restarts (worker)",
+            value=float(args.restarts),
+            passed=args.restarts == 0,
+            tolerance="0",
+        )
+    )
+    verdict = overall_verdict(worker_rows, checks)
+    print(format_worker_table(worker_rows))
+    print()
+    print(format_service_table(checks))
+    print(f"\nOverall: {verdict}")
+    return verdict_exit_code(verdict)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = _parse_args(argv)
-    if args.part == "local-mock":
-        result = asyncio.run(
-            run_local_mock_benchmark(rounds=args.rounds, warmup=args.warmup)
+    if args.serve:
+        return _serve_main(args.offline_browser_binary)
+
+    if args.part == "wait-ready":
+        elapsed_ms = asyncio.run(
+            wait_worker_ready(args.worker_address, timeout_s=args.timeout)
         )
-        if args.as_json:
-            print(json.dumps(result, indent=2))
-        else:
-            print(result["table"])
-            print(
-                f"\nOverall: {result['verdict']} "
-                f"(background /v1/recognize requests: {result['busy_recognition_requests']})"
-            )
-        return 0 if result["verdict"] != "failed" else 1
+        print(f"{elapsed_ms:.1f}")
+        return EXIT_PASSED
+
+    if args.part == "format-worker":
+        return _handle_format_worker(args)
 
     if args.part == "worker":
+        selected = (args.case,) if args.case else WORKER_CASES
         rows = asyncio.run(
             measure_worker_cases(
                 worker_address=args.worker_address,
                 threads=args.threads,
                 reps=args.rounds,
                 warmup=args.warmup,
+                cases=selected,
                 peak_mem_mib=args.peak_mem_mib,
                 mem_source=args.mem_source,
                 cpu_sec_per_job=args.cpu_sec_per_job,
@@ -774,22 +1353,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         verdict = overall_verdict(rows, [])
         if args.as_json:
-            print(
-                json.dumps(
-                    {
-                        "part": "worker",
-                        "verdict": verdict,
-                        "rows": [asdict(r) for r in rows],
-                    },
-                    indent=2,
-                )
-            )
+            print(json.dumps([asdict(r) for r in rows]))
         else:
             print(format_worker_table(rows))
             print(f"\nOverall: {verdict}")
-        return 0 if verdict != "failed" else 1
+        return verdict_exit_code(verdict)
 
-    return 0
+    if args.part == "service":
+        restarts = json.loads(args.restarts_json) if args.restarts_json else None
+        with LocalFixtureServer(port=args.fixture_port) as fixture:
+            result = asyncio.run(
+                run_service_benchmark(
+                    urls={
+                        "off": args.url_off,
+                        "busy": args.url_busy,
+                        "unavailable": args.url_unavailable,
+                    },
+                    fixture_url=fixture.base_url,
+                    suite=args.suite,
+                    rounds=args.rounds,
+                    warmup=args.warmup,
+                    min_busy_jobs=args.min_busy_jobs,
+                    restarts=restarts,
+                )
+            )
+    else:
+        result = asyncio.run(
+            run_local_mock_benchmark(
+                rounds=args.rounds,
+                warmup=args.warmup,
+                min_busy_jobs=args.min_busy_jobs,
+            )
+        )
+
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["table"])
+        print(
+            f"\nOverall: {result['verdict']} "
+            f"(busy /v1/recognize: {result['busy_recognition_completed']} ok, "
+            f"{result['busy_recognition_failures']} failed)"
+        )
+    return verdict_exit_code(result["verdict"])
 
 
 if __name__ == "__main__":
