@@ -12,6 +12,7 @@ from uuid import UUID
 
 from src.http_policy import (
     MAX_RESPONSE_BYTES,
+    REDIRECTS,
     Deadline,
     Disposition,
     ErrorKind,
@@ -223,42 +224,45 @@ async def execute_http(
                         quote=False,
                         stream_buffer_chunks=_STREAM_BUFFER_CHUNKS,
                     ) as upstream:
-                        chain.observe_url(upstream.url)
+                        chain.observe_url(upstream.url, cookies=session.cookies.jar)
                         status = upstream.status_code
                         target_headers = dict(upstream.headers)
-                        if (
-                            chain.advance(
-                                status, header(target_headers, "location") or None
-                            )
-                            is not None
-                        ):
-                            # Close the redirect body before initiating the next hop.
-                            continue
-                        media = content_mime(
-                            header(target_headers, "content-type", "text/html")
-                        )
-                        if request.return_only_cookies and media != "text/html":
-                            data = b""
+                        if status in REDIRECTS:
+                            location = header(target_headers, "location") or None
                         else:
-                            if not request.return_only_cookies and media in {
-                                "application/octet-stream",
-                                "application/epub+zip",
-                            }:
-                                raise HTTPPolicyError(ErrorKind.UNSUPPORTED_CONTENT)
-                            data = await read_bounded(
-                                upstream.aiter_content(),
-                                deadline,
-                                limit=body_limit,
-                                content_length=header(target_headers, "content-length"),
+                            location = None
+                            media = content_mime(
+                                header(target_headers, "content-type", "text/html")
                             )
-                        disposition = response_disposition(
-                            status, target_headers, body=data
-                        )
-                        content_type, content = format_response(
-                            data,
-                            target_headers,
-                            cookies_only=request.return_only_cookies,
-                        )
+                            if request.return_only_cookies and media != "text/html":
+                                data = b""
+                            else:
+                                if not request.return_only_cookies and media in {
+                                    "application/octet-stream",
+                                    "application/epub+zip",
+                                }:
+                                    raise HTTPPolicyError(ErrorKind.UNSUPPORTED_CONTENT)
+                                data = await read_bounded(
+                                    upstream.aiter_content(),
+                                    deadline,
+                                    limit=body_limit,
+                                    content_length=header(
+                                        target_headers, "content-length"
+                                    ),
+                                )
+                            disposition = response_disposition(
+                                status, target_headers, body=data
+                            )
+                            content_type, content = format_response(
+                                data,
+                                target_headers,
+                                cookies_only=request.return_only_cookies,
+                            )
+                    if status in REDIRECTS:
+                        # Advance after closing the redirect stream so accepted
+                        # cookie changes from the hop have settled in the jar.
+                        chain.advance(status, location, cookies=session.cookies.jar)
+                        continue
                     # Snapshot cookies after the streaming response is closed so
                     # all accepted cookie changes from the hop have settled.
                     final = chain.current.target.url

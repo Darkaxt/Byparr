@@ -1,6 +1,6 @@
 """Real curl-cffi requests against an isolated, local fixture."""
 
-# ruff: noqa: C901, D103, ANN202, ANN002, SIM105 - standalone fixture/operator conventions.
+# ruff: noqa: C901, D103, ANN202, ANN002, SIM105, PLR0912, PLR2004 - standalone fixture/operator conventions.
 
 import asyncio
 import threading
@@ -58,6 +58,42 @@ def local_server():
                 data = b"x" * 1024
             elif self.path == "/slow":
                 threading.Event().wait(1)
+            elif self.path == "/cookie-gate":
+                if "gate=ok" in self.headers.get("Cookie", ""):
+                    status, data = 200, b'{"passed":true}'
+                else:
+                    status, data, extra = (
+                        307,
+                        b"",
+                        {
+                            "Location": "/cookie-gate",
+                            "Set-Cookie": "gate=ok; Path=/",
+                        },
+                    )
+            elif self.path == "/loop-plain":
+                status, data, extra = 307, b"", {"Location": "/loop-plain"}
+            elif self.path == "/loop-a":
+                status, data, extra = 302, b"", {"Location": "/loop-b"}
+            elif self.path == "/loop-b":
+                status, data, extra = 302, b"", {"Location": "/loop-a"}
+            elif self.path == "/loop-same-cookie":
+                status, data, extra = (
+                    307,
+                    b"",
+                    {
+                        "Location": "/loop-same-cookie",
+                        "Set-Cookie": "gate=same; Path=/",
+                    },
+                )
+            elif self.path == "/loop-new-cookie":
+                status, data, extra = (
+                    307,
+                    b"",
+                    {
+                        "Location": "/loop-new-cookie",
+                        "Set-Cookie": f"gate={len(seen)}; Path=/",
+                    },
+                )
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
             if "Content-Type" not in extra:
@@ -170,3 +206,31 @@ async def test_admission_bound_and_cancel():
             await task
         assert admission.waiting == 0
     assert admission.active == 0
+
+
+@pytest.mark.asyncio
+async def test_real_same_url_redirect_with_new_cookie(local_server):
+    base, seen = local_server
+    result = await execute_http(LinkRequest(url=base + "/cookie-gate"))
+    solution = result.response.solution
+    assert (solution.url, solution.status, solution.response) == (
+        base + "/cookie-gate",
+        200,
+        '{"passed":true}',
+    )
+    assert len(seen) == 2
+    assert seen[-1][2]["Cookie"] == "gate=ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    ["/loop-plain", "/loop-a", "/loop-same-cookie", "/loop-new-cookie"],
+)
+async def test_real_redirect_loops_still_fail(local_server, path):
+    base, seen = local_server
+    with pytest.raises(HTTPPolicyError) as error:
+        await execute_http(LinkRequest(url=base + path))
+    assert error.value.kind is ErrorKind.REDIRECT_LOOP
+    assert "gate=" not in str(error.value)
+    assert len(seen) <= 5

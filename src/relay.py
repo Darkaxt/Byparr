@@ -20,6 +20,7 @@ from contextlib import (
 )
 from dataclasses import dataclass
 from http import HTTPMethod, HTTPStatus
+from http.cookiejar import Cookie
 from http.cookies import CookieError, SimpleCookie
 from ipaddress import ip_address, ip_network
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -34,6 +35,7 @@ from src.challenge import solve_challenge
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.http_policy import (
+    REDIRECTS,
     Deadline,
     ErrorKind,
     HTTPPolicyError,
@@ -382,12 +384,24 @@ async def _transfer(
                 raise
 
 
+def _relay_cookies(session: AsyncSession) -> list[Cookie]:
+    """Exclude cf_clearance, which is owned by the challenge retry loop."""
+    return [c for c in session.cookies.jar if c.name != CLEARANCE]
+
+
 async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
     """Follow the operation to its final response; the stack owns what stays open."""
     deadline = Deadline(job.timeout / 1000)
-    chain = RedirectChain(job.url, job.method, job.headers, job.content, deadline)
     session = await stack.enter_async_context(create_session())
-    _load_cookies(session, job, chain.current.target)
+    _load_cookies(session, job, parse_url(job.url))
+    chain = RedirectChain(
+        job.url,
+        job.method,
+        job.headers,
+        job.content,
+        deadline,
+        cookies=_relay_cookies(session),
+    )
     from curl_cffi import CurlOpt  # noqa: PLC0415 - optional engine
 
     earlier: list[tuple[str, str]] = []  # (host, Set-Cookie) from redirects
@@ -395,6 +409,7 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
     while True:
         hop = chain.current
         _, host, port = hop.target.origin
+        redirect: tuple[int, str | None] | None = None
         async with AsyncExitStack() as attempt:
             await attempt.enter_async_context(relay_admission.transaction(deadline))
             addresses = await _bounded(public_addresses(host, port), deadline)
@@ -433,8 +448,10 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
                     if name.lower() not in _REMOVED
                     and not (name.lower() == "set-cookie" and _is_clearance(value))
                 ]
+                status = upstream.status_code
                 location = header(upstream.headers, "location") or None
-                if chain.advance(upstream.status_code, location) is None:
+                if status not in REDIRECTS:
+                    deadline.require()
                     length = _body_length(hop.method, upstream)
                     if length is not None and length > MAX_RESPONSE:
                         raise HTTPPolicyError(ErrorKind.BODY_LIMIT)
@@ -450,7 +467,10 @@ async def exchange(job: RelayRequest, stack: AsyncExitStack) -> Exchange:
                     if name.lower() == "set-cookie"
                 ]
                 repeats = 0
-                continue
+                redirect = (status, location)
+        if redirect is not None:
+            chain.advance(redirect[0], redirect[1], cookies=_relay_cookies(session))
+            continue
         # The site did not process a challenged request, so this hop alone is
         # sent again. Another request may have renewed the clearance meanwhile.
         # Count the sends themselves: a POST gets exactly one repeat.

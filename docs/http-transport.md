@@ -113,7 +113,9 @@ midway is cut off, never ended as if it were complete.
 ## Execution and monitoring
 
 - Redirects are explicit HTTP redirects. Cycle detection and the total deadline
-  end loops; there is no fixed redirect hop count. HTTPS downgrades and
+  end loops; there is no fixed redirect hop count. A redirect back to a visited
+  URL is allowed when the cookies that would be sent to it changed since the
+  previous visit, up to three such returns per URL. HTTPS downgrades and
   malformed or credential-bearing URLs are rejected. Sensitive headers are
   removed on cross-origin transitions. HTTP-only cross-origin POST preservation
   is refused; the existing browser path is unchanged.

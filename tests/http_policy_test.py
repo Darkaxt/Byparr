@@ -7,6 +7,7 @@ from http.cookiejar import Cookie
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 from src.http_policy import (
+    MAX_COOKIE_RETURNS,
     Deadline,
     Disposition,
     ErrorKind,
@@ -159,6 +160,94 @@ class RedirectTests(TestCase):
             self.assertIsNone(
                 self.chain().advance(status, "https://other.test/ignored")
             )
+
+    def _cookie(
+        self,
+        name,
+        value,
+        *,
+        domain="example.test",
+        domain_specified=False,
+        path="/",
+        secure=False,
+        expires=None,
+    ):
+        return Cookie(
+            0,
+            name,
+            value,
+            None,
+            False,
+            domain,
+            domain_specified,
+            domain.startswith("."),
+            path,
+            True,
+            secure,
+            expires,
+            False,
+            None,
+            None,
+            {},
+        )
+
+    def test_same_url_redirect_allowed_when_matching_cookies_change(self):
+        chain = self.chain()
+        jar = [self._cookie("sid", "one")]
+        hop = chain.advance(307, "/first", cookies=jar, now=100.0)
+        self.assertEqual(hop.target.url, "https://example.test/first")
+        # Same cookie value again is a loop.
+        error = self.assert_kind(
+            ErrorKind.REDIRECT_LOOP,
+            lambda: chain.advance(307, "/first", cookies=jar, now=100.0),
+        )
+        self.assertNotIn("one", str(error))
+
+    def test_cookie_changing_returns_are_bounded(self):
+        chain = self.chain()
+        for step in range(MAX_COOKIE_RETURNS):
+            hop = chain.advance(
+                307,
+                "/first",
+                cookies=[self._cookie("sid", f"v{step}")],
+                now=100.0,
+            )
+            self.assertEqual(hop.target.url, "https://example.test/first")
+        self.assert_kind(
+            ErrorKind.REDIRECT_LOOP,
+            lambda: chain.advance(
+                307,
+                "/first",
+                cookies=[self._cookie("sid", "overflow")],
+                now=100.0,
+            ),
+        )
+
+    def test_non_matching_cookies_do_not_bypass_loop_detection(self):
+        cases = (
+            ("other domain", self._cookie("sid", "x", domain="other.test")),
+            ("other path", self._cookie("sid", "x", path="/other")),
+            ("expired", self._cookie("sid", "x", expires=50)),
+        )
+        for label, cookie in cases:
+            with self.subTest(case=label):
+                chain = self.chain()
+                self.assert_kind(
+                    ErrorKind.REDIRECT_LOOP,
+                    lambda ch=chain, c=cookie: ch.advance(
+                        307, "/first", cookies=[c], now=100.0
+                    ),
+                )
+        http_chain = RedirectChain(
+            "http://example.test/first", "GET", {}, None, Deadline(30)
+        )
+        secure_cookie = self._cookie("sid", "x", secure=True)
+        self.assert_kind(
+            ErrorKind.REDIRECT_LOOP,
+            lambda: http_chain.advance(
+                307, "/first", cookies=[secure_cookie], now=100.0
+            ),
+        )
 
 
 class ResponseTests(IsolatedAsyncioTestCase):

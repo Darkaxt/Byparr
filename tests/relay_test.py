@@ -1,6 +1,6 @@
 """Relay contract against a local site that challenges like Cloudflare does."""
 
-# ruff: noqa: PLR0912, N815, ARG001, C901, D102, D103, D107, ANN202, ANN002, ANN003, PLR2004, PT018 - standalone fixture/operator conventions.
+# ruff: noqa: PLR0912, PLR0915, N815, ARG001, C901, D102, D103, D107, ANN202, ANN002, ANN003, PLR2004, PT018 - standalone fixture/operator conventions.
 
 import asyncio
 import base64
@@ -121,6 +121,36 @@ def site(monkeypatch):
                     pass
             elif path == "/declared":
                 self.reply(200, b"x", ("Content-Length", str(relay.MAX_RESPONSE + 1)))
+            elif path == "/cookie-gate":
+                if "gate=ok" in cookie:
+                    self.reply(200, b"passed", ("Content-Type", "text/plain"))
+                else:
+                    self.reply(
+                        307,
+                        b"",
+                        ("Location", "/cookie-gate"),
+                        ("Set-Cookie", "gate=ok; Path=/"),
+                    )
+            elif path == "/loop-plain":
+                self.reply(307, b"", ("Location", "/loop-plain"))
+            elif path == "/loop-a":
+                self.reply(302, b"", ("Location", "/loop-b"))
+            elif path == "/loop-b":
+                self.reply(302, b"", ("Location", "/loop-a"))
+            elif path == "/loop-same-cookie":
+                self.reply(
+                    307,
+                    b"",
+                    ("Location", "/loop-same-cookie"),
+                    ("Set-Cookie", "gate=same; Path=/"),
+                )
+            elif path == "/loop-new-cookie":
+                self.reply(
+                    307,
+                    b"",
+                    ("Location", "/loop-new-cookie"),
+                    ("Set-Cookie", f"gate={len(state.seen)}; Path=/"),
+                )
             else:
                 self.reply(
                     200,
@@ -500,3 +530,24 @@ def test_engine_errors_come_from_the_launched_browser():
         return kind.__module__.split("._impl")[0].split(".async_api")[0]
 
     assert package(engine.Error) == package(launcher.Browser)
+
+
+def test_relay_same_url_redirect_with_new_cookie(api, site):
+    result = call(api, site.base + "/cookie-gate")
+    assert result.status_code == 200
+    assert result.content == b"passed"
+    assert result.headers["x-relay-status"] == "200"
+    assert result.headers["x-relay-url"] == site.base + "/cookie-gate"
+    assert ["set-cookie", "gate=ok; Path=/"] in metadata(result)
+    assert len(site.seen) == 2
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/loop-plain", "/loop-a", "/loop-same-cookie", "/loop-new-cookie"],
+)
+def test_relay_redirect_loops_still_fail(api, site, path):
+    result = call(api, site.base + path)
+    assert result.status_code == 502
+    assert result.json()["detail"] == "HTTP redirect loop"
+    assert len(site.seen) <= 5

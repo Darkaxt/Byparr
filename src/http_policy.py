@@ -8,6 +8,7 @@ all awaits, including response acquisition and cancellation.
 
 import asyncio
 import base64
+import hashlib
 import math
 import re
 import time
@@ -24,6 +25,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 MAX_DNS_NAME_LENGTH = 253
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_COOKIE_RETURNS = 3
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _BODY_HEADERS = frozenset(
     {
@@ -247,6 +249,9 @@ class RedirectChain:
         headers: Mapping[str, str],
         body: bytes | None,
         deadline: Deadline,
+        *,
+        cookies: Iterable[Cookie] = (),
+        now: float | None = None,
     ):
         """Start tracking the normalized original request."""
         if method not in {"GET", "HEAD", "POST"} or (
@@ -259,24 +264,54 @@ class RedirectChain:
         self.current = RequestHop(
             parse_url(url), method, MappingProxyType(dict(headers)), body
         )
-        self._visited = {(method, self.current.target.url)}
+        initial = _cookie_digest(cookies, self.current.target, now)
+        self._visited: dict[tuple[str, str], set[bytes]] = {
+            (method, self.current.target.url): {initial}
+        }
 
-    def observe_url(self, url: str) -> None:
+    def _record_visit(
+        self,
+        method: str,
+        target: ParsedURL,
+        cookies: Iterable[Cookie],
+        now: float | None,
+    ) -> None:
+        key = method, target.url
+        digest = _cookie_digest(cookies, target, now)
+        seen = self._visited.get(key)
+        if seen is None:
+            self._visited[key] = {digest}
+            return
+        if digest in seen or len(seen) > MAX_COOKIE_RETURNS:
+            raise HTTPPolicyError(ErrorKind.REDIRECT_LOOP)
+        seen.add(digest)
+
+    def observe_url(
+        self,
+        url: str,
+        *,
+        cookies: Iterable[Cookie] = (),
+        now: float | None = None,
+    ) -> None:
         """Use the effective URL for relative redirects, without implicit origin changes."""
         target = parse_url(url)
         current = self.current
         if target.origin != current.target.origin:
             raise HTTPPolicyError(ErrorKind.INVALID_REDIRECT)
         if target.url != current.target.url:
-            key = current.method, target.url
-            if key in self._visited:
-                raise HTTPPolicyError(ErrorKind.REDIRECT_LOOP)
-            self._visited.add(key)
+            self._record_visit(current.method, target, cookies, now)
             self.current = RequestHop(
                 target, current.method, current.headers, current.body
             )
 
-    def advance(self, status: int, location: str | None) -> RequestHop | None:
+    def advance(
+        self,
+        status: int,
+        location: str | None,
+        *,
+        cookies: Iterable[Cookie] = (),
+        now: float | None = None,
+    ) -> RequestHop | None:
         """Return the next hop only for an actual HTTP redirect response."""
         self.deadline.require()
         if status not in REDIRECTS:
@@ -311,10 +346,7 @@ class RedirectChain:
             headers = {
                 k: v for k, v in headers.items() if k.lower() in _CROSS_ORIGIN_HEADERS
             }
-        key = method, target.url
-        if key in self._visited:
-            raise HTTPPolicyError(ErrorKind.REDIRECT_LOOP)
-        self._visited.add(key)
+        self._record_visit(method, target, cookies, now)
         self.current = RequestHop(target, method, MappingProxyType(headers), body)
         return self.current
 
@@ -492,6 +524,26 @@ def format_response(
     if not body and mime not in {"application/epub+zip", "application/octet-stream"}:
         return content_type, ""
     raise HTTPPolicyError(ErrorKind.UNSUPPORTED_CONTENT)
+
+
+def _cookie_digest(
+    cookies: Iterable[Cookie], target: ParsedURL, now: float | None = None
+) -> bytes:
+    """Hash the cookies that would be sent to target, never retaining values."""
+    at = time.time() if now is None else now
+    pairs = sorted(
+        (cookie.name, cookie.value or "")
+        for cookie in cookies
+        if _cookie_matches(cookie, target, at)
+    )
+    digest = hashlib.sha256()
+    for name, value in pairs:
+        name_bytes = name.encode("utf-8", "surrogateescape")
+        value_bytes = value.encode("utf-8", "surrogateescape")
+        digest.update(f"{len(name_bytes)}:{len(value_bytes)}:".encode("ascii"))
+        digest.update(name_bytes)
+        digest.update(value_bytes)
+    return digest.digest()
 
 
 def _cookie_matches(cookie: Cookie, target: ParsedURL, now: float) -> bool:
