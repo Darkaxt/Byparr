@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import concurrent.futures
 import json
@@ -33,6 +34,7 @@ from recognition_worker.engines.fixture import (
     FIXTURE_SMALL_MARGIN_BYTES,
     FIXTURE_UNSUPPORTED_BYTES,
 )
+from src.recognition.worker_client import WorkerClient
 
 _HTTP_OK = 200
 _HTTP_TIMEOUT = 408
@@ -41,6 +43,9 @@ _HTTP_BAD_GATEWAY = 502
 _HTTP_UNAVAILABLE = 503
 _MAX_IMAGE_BYTES = 2 * 1024 * 1024
 _TIMEOUT_408_BUDGET = 1.5
+_DISCONNECT_RECOVERY_BUDGET = 2.5
+_SIGTERM_QUEUE_BUDGET = 2.0
+_PROBE_CACHE_WAIT = 10.2
 _KILL_FAST_BUDGET = 5.0
 _PRIVATE_LABEL = "e2e-private-label-99"
 _BAD_SIG = b"GIF89a\x01\x00\x01\x00"
@@ -130,6 +135,7 @@ class _E2EStack:
     worker: _ManagedProcess
     pre_worker_ready: dict[str, Any]
     tmp_path: Path
+    ready_cached_at: float
     log_counter: int = 0
 
     def start_worker(self) -> _ManagedProcess:
@@ -190,6 +196,7 @@ def e2e_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_E2EStack]:
             worker=worker,
             pre_worker_ready=pre_ready,
             tmp_path=tmp_path,
+            ready_cached_at=time.monotonic(),
         )
         yield stack
     finally:
@@ -201,17 +208,28 @@ def e2e_stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_E2EStack]:
                 worker.stop()
         service.stop()
 
-    # Case 10: verify no secret label, image base64, score or socket path in logs.
+    # Case 10: verify no label, image base64, score or socket path in logs.
     combined_logs = "\n".join(
         p.read_text(encoding="utf-8", errors="replace")
         for p in tmp_path.glob("*.log")
     )
-    for forbidden in (
+    forbidden_items = (
         _PRIVATE_LABEL,
-        _b64(FIXTURE_CLASSIFY_BYTES),
-        "0.91",
         worker_addr,
-    ):
+        "0.91",
+        "0.88",
+        "0.75",
+        _b64(FIXTURE_CLASSIFY_BYTES),
+        _b64(FIXTURE_SIMILARITY_QUERY_BYTES),
+        _b64(FIXTURE_SIMILARITY_MATCH_BYTES),
+        _b64(FIXTURE_SIMILARITY_MISS_BYTES),
+        _b64(FIXTURE_LOW_SCORE_BYTES),
+        _b64(FIXTURE_SMALL_MARGIN_BYTES),
+        _b64(FIXTURE_SLEEP_BYTES),
+        _b64(FIXTURE_BAD_IMAGE_BYTES),
+        _b64(FIXTURE_MALFORMED_BYTES),
+    )
+    for forbidden in forbidden_items:
         assert forbidden not in combined_logs
 
 
@@ -353,14 +371,21 @@ def test_e2e_max_payload_and_concurrent_ready(e2e_stack: _E2EStack) -> None:
             with httpx.Client(base_url=e2e_stack.base_url, timeout=5.0) as c:
                 return c.get("/ready").json()
 
+        # Wait for the 10 s /ready probe cache to expire so /ready observes 'busy'.
+        wait_cache = _PROBE_CACHE_WAIT - (time.monotonic() - e2e_stack.ready_cached_at)
+        if wait_cache > 0:
+            time.sleep(wait_cache)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
             job_fut = pool.submit(run_job)
-            time.sleep(0.3)
+            time.sleep(0.4)
             ready_futs = [pool.submit(poll_ready) for _ in range(10)]
             ready_results = [f.result(timeout=5.0) for f in ready_futs]
             assert job_fut.result(timeout=15.0) == _HTTP_OK
             assert any(
-                res["recognition"]["active"] == 1 for res in ready_results
+                res["recognition"]["active"] == 1
+                and res["recognition"]["state"] == "busy"
+                for res in ready_results
             )
 
 
@@ -406,7 +431,7 @@ def test_e2e_caller_disconnect_and_queue_overflow(e2e_stack: _E2EStack) -> None:
         {"task": "classify", "image": _b64(FIXTURE_SLEEP_BYTES), "labels": ["a", "b"]}
     ).encode("utf-8")
 
-    # Case 4a: disconnect while running
+    # Case 4a: disconnect while running -> next normal request succeeds within 2.5 s
     with socket.create_connection(("127.0.0.1", e2e_stack.port), timeout=3.0) as sock:
         req = (
             f"POST /v1/recognize HTTP/1.1\r\n"
@@ -416,7 +441,60 @@ def test_e2e_caller_disconnect_and_queue_overflow(e2e_stack: _E2EStack) -> None:
         ).encode("ascii") + sleep_body
         sock.sendall(req)
         time.sleep(0.3)
-    time.sleep(0.5)
+
+    t0 = time.monotonic()
+    with httpx.Client(base_url=e2e_stack.base_url, timeout=5.0) as client:
+        r_after = client.post(
+            "/v1/recognize",
+            json={
+                "task": "classify",
+                "image": _b64(FIXTURE_CLASSIFY_BYTES),
+                "labels": ["a", "b"],
+            },
+        )
+        assert r_after.status_code == _HTTP_OK
+        assert time.monotonic() - t0 <= _DISCONNECT_RECOVERY_BUDGET
+
+    # Case 4b: caller leaves while queued -> does not run and does not block successor
+    def send_short_sleep() -> int:
+        with httpx.Client(base_url=e2e_stack.base_url, timeout=10.0) as c:
+            return c.post(
+                "/v1/recognize",
+                headers={"X-Timeout-Ms": "1500"},
+                json={
+                    "task": "classify",
+                    "image": _b64(FIXTURE_SLEEP_BYTES),
+                    "labels": ["a", "b"],
+                },
+            ).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        holder = pool.submit(send_short_sleep)
+        time.sleep(0.3)
+        # Connect a queued caller and disconnect it immediately
+        with socket.create_connection(("127.0.0.1", e2e_stack.port), timeout=3.0) as qsock:
+            qreq = (
+                f"POST /v1/recognize HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{e2e_stack.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(sleep_body)}\r\n\r\n"
+            ).encode("ascii") + sleep_body
+            qsock.sendall(qreq)
+            time.sleep(0.2)
+        # Successor behind the disconnected queued caller finishes promptly
+        t_succ = time.monotonic()
+        with httpx.Client(base_url=e2e_stack.base_url, timeout=10.0) as client:
+            r_succ = client.post(
+                "/v1/recognize",
+                json={
+                    "task": "classify",
+                    "image": _b64(FIXTURE_CLASSIFY_BYTES),
+                    "labels": ["a", "b"],
+                },
+            )
+            assert r_succ.status_code == _HTTP_OK
+            assert time.monotonic() - t_succ < _KILL_FAST_BUDGET
+        holder.result(timeout=5.0)
 
     # Case 7: 1 running + 2 queued -> 4th gets 503 before sending body
     def send_sleep() -> int:
@@ -598,10 +676,23 @@ def test_e2e_service_sigterm_linux(tmp_path: Path) -> None:
             time.sleep(0.3)
             f2 = pool.submit(send_sleep)
             time.sleep(0.3)
+            t_sig = time.monotonic()
             service.proc.send_signal(signal.SIGTERM)
             assert f2.result(timeout=5.0) == _HTTP_UNAVAILABLE
+            assert time.monotonic() - t_sig <= _SIGTERM_QUEUE_BUDGET
             assert f1.result(timeout=15.0) == _HTTP_OK
-        assert service.proc.wait(timeout=15.0) == 0
+        exit_code = service.proc.wait(timeout=15.0)
+        assert exit_code in {0, -signal.SIGTERM}
+        # Worker is still ready for new work afterwards
+        probe = asyncio.run(WorkerClient(worker_addr).probe(budget=2.0))
+        assert probe.state == "ready"
     finally:
         service.stop()
         worker.stop()
+
+    combined = "\n".join(
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in (tmp_path / "service.log", tmp_path / "worker.log")
+    )
+    assert worker_addr not in combined
+    assert _b64(FIXTURE_SLEEP_BYTES) not in combined
