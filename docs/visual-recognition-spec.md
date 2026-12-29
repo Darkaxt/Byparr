@@ -79,9 +79,12 @@ Not based on another program. Status lives in the stage issues, not here.
   table score 0 everywhere, so they are `uncertain`. Table entries can also say
   unreadable, unsupported, slow, unavailable or malformed, for tests.
 - **R3.3 Worker client.** Talks to a separate process over a Unix socket. One
-  connection per job; closing it cancels the job. The client's slot stays taken until
-  the worker closes its side too, for at most 5 seconds; after that the backend counts
-  as unavailable until a probe says `ready`.
+  connection per job. To cancel, the client closes only its sending side and goes on
+  reading; the worker closes the connection when the job has really ended. The caller
+  gets its 408 at the deadline without waiting for that: a separate cleanup keeps the
+  slot until the worker has closed, for at most 5 seconds. If it has not by then, the
+  connection is dropped and the backend is `unavailable` until a new probe answers `ok`;
+  a cached probe does not count.
 - **R3.4 No new dependency in the core image**: no inference runtime, image
   library or model. No external inference service is needed or contacted.
 
@@ -105,8 +108,10 @@ Not based on another program. Status lives in the stage issues, not here.
   answers `busy` until the old job has really ended and `starting` until the new child
   is ready. A child that dies by itself is handled the same way, with a growing pause
   between restarts.
-- **R4.5 Bounded input.** At most 4 connections. A frame header must arrive within 2
-  seconds and the images within 5; lengths are validated before memory is reserved. A
+- **R4.5 Bounded input.** At most 4 connections. A complete frame, not only its first bytes, must arrive
+  within 2 seconds and all images within 5, or the connection is closed; lengths are
+  validated before memory is reserved. The end of the client's sending side during a
+  job cancels it. A
   probe is answered while a job runs. A stale socket file is replaced at start.
 
 ### Resources and health
@@ -122,8 +127,8 @@ Not based on another program. Status lives in the stage issues, not here.
 - **R5.3 Independence.** Recognition never takes or waits for a browser lease. Measured
   under the production limits against recognition off: with a worker that is busy all
   the time, a browser request on a local page takes at most 15 % longer (median) and
-  `/ready`, `/v1` over HTTP and `/v1/relay` stay under 100 ms at the 95th percentile on
-  local fixtures; with an unavailable worker the difference is within 5 %. No restart
+  `/v1/epub` and `/load` on local pages at most 15 % longer as well, and `/ready`, `/v1`
+  over HTTP and `/v1/relay` stay under 100 ms at the 95th percentile on local fixtures; with an unavailable worker the difference is within 5 %. No restart
   and no slot left taken afterwards.
 - **R5.4 Health.** When enabled, `/ready` has `recognition` with the backend, its
   state (`ready`, `busy`, `starting`, `unavailable`), active, queued and the limit. A probe takes at
@@ -169,8 +174,12 @@ Not based on another program. Status lives in the stage issues, not here.
   - `/assist` itself is a fixed page without data. The link carries ID and key behind
     `#`, which browsers do not send; the page removes them from the address bar.
   - `ASSIST_ORIGIN` is the one address the view is used at: `https`, or `http` for a
-    loopback address. The `Host` of every `/assist` request, and `Origin` when present,
-    must match it. Otherwise assist does not start.
+    loopback address. Every request that carries a key, the `/v1` request that brings it
+    included, must come over that transport: its `Host`, and `Origin` when present, match
+    the address, and for `https` the proxy in front says `X-Forwarded-Proto: https`; for a
+    loopback address the peer is loopback itself. Anything else is refused, a `/v1`
+    request with 422 before a browser starts. The documentation says that the proxy must
+    set this header itself and be the only way in from other machines.
   - Missing, wrong and expired keys and unknown IDs get the same 404.
   - Answers are `no-store`, the page cannot be framed and loads nothing external, and
     input needs a JSON content type.

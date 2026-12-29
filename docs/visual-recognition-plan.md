@@ -37,7 +37,8 @@ the frame is sent, counted by the worker from the frame's arrival. The client en
 own clock as well, sending included. Answer: one frame,
 `{"v":1,"status":"ok|unsupported|bad_image|busy|starting|failed","name","model","tasks","scores"}`;
 a probe is answered with `ok`, `busy` or `starting`, and `busy` or `starting` for a job
-becomes 503.
+becomes 503. The client's half-close means cancel; the worker's close means that the
+job has ended.
 Another version is answered with `failed`. The client closing the connection
 cancels.
 
@@ -50,7 +51,8 @@ cancels.
   R2.5, thresholds at their exact value, malformed scores and unreadable images. A short
   deadline while queued and in mid-upload, and a caller leaving at each step. With an
   engine that ignores cancellation: caller gone, deadline, restart between probe and
-  job, and a job right after; the old process has ended before the next job starts.
+  job, a job right after, a worker that closes late or never, and a partial frame; the 408
+  is on time in each; the old process has ended before the next job starts.
 
 ## Stage 3: real engine and worker image (R4.1 to R4.3, benchmarks of R7.3)
 
@@ -69,7 +71,8 @@ cancels.
 - Evidence: local fixture pages in the real browser: passed by hand, "Done" while the
   check is still there, deadline, caller gone during start and work with a second request
   waiting, no operation left when the browser is handed on. Denied reads and inputs:
-  missing, wrong and stale key, reused ID, other `Host` or `Origin`; the logs of all this
+  missing, wrong and stale key, reused ID, other `Host` or `Origin`, and a key sent to
+  `/v1` over cleartext from another machine; the logs of all this
   hold no key and no text. Report and assist settings in every combination, for 200, 408,
   409 and 502, with `browser`, `auto` and scripts.
 
