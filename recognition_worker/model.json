@@ -1,0 +1,31 @@
+{
+  "name": "clip-vit-base-patch32-int8",
+  "repository": "Xenova/clip-vit-base-patch32",
+  "revision": "6b7c523703ae26e39be4b03774966f8571c7f523",
+  "files": [
+    {
+      "role": "image",
+      "path": "onnx/vision_model_quantized.onnx",
+      "size": 89117001,
+      "sha256": "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299"
+    },
+    {
+      "role": "text",
+      "path": "onnx/text_model_quantized.onnx",
+      "size": 64504507,
+      "sha256": "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a"
+    },
+    {
+      "role": "tokenizer",
+      "path": "tokenizer.json",
+      "size": 2224119,
+      "sha256": "f7f3b7af117d467b58374797691a6438d3e6b9e9cef800dfd5dced7f697a90cd"
+    }
+  ],
+  "prompt": "{label}",
+  "logitScale": 100.0,
+  "similarity": {
+    "zero": 0.8,
+    "one": 1.0
+  }
+}

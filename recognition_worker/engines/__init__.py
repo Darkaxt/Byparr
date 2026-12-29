@@ -15,7 +15,7 @@ class UnsupportedTaskError(Exception):
 
 
 class ModelError(Exception):
-    """Raised by an engine when model files are missing, corrupted, or unloadable."""
+    """Raised at construction when a model file is missing, altered or unusable."""
 
 
 class Engine(Protocol):
@@ -42,4 +42,10 @@ def create_engine(name: str) -> Engine:
         from recognition_worker.engines.fixture import FixtureEngine  # noqa: PLC0415
 
         return FixtureEngine()
+    if name == "onnx":
+        from recognition_worker.engines.onnx_embedding import (  # noqa: PLC0415
+            OnnxEmbeddingEngine,
+        )
+
+        return OnnxEmbeddingEngine.from_environment()
     raise ValueError("unknown_engine")
