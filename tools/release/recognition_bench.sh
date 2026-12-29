@@ -55,7 +55,7 @@ tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX")
 dump_logs() {
   cid=$1
   echo "--- last 20 log lines of $cid ---" >&2
-  docker logs --tail 20 "$cid" 2>&1 >&2 || true
+  docker logs --tail 20 "$cid" >&2 2>&1 || true
   echo "--- end logs of $cid ---" >&2
 }
 
@@ -341,7 +341,7 @@ case "$profile" in
     r=0; run_worker_part 2 "${BENCH_ROUNDS:-5}" || r=$?; merge_rc "$r"
     ;;
   service-http)
-    r=0; run_service_part http "${BENCH_ROUNDS:-60}" 0 || r=$?; merge_rc "$r"
+    r=0; run_service_part http "${BENCH_ROUNDS:-150}" 0 || r=$?; merge_rc "$r"
     ;;
   service-v1)
     r=0; run_service_part v1 "${BENCH_ROUNDS:-25}" 0 || r=$?; merge_rc "$r"

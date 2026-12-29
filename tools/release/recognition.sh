@@ -30,6 +30,7 @@ else
     --env PYTHONPATH=/app:/probe/libs \
     --env PYTEST_ADDOPTS=--noconftest \
     --mount "type=bind,src=$PWD/tests,dst=/app/tests,readonly" \
+    --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
     --mount "type=bind,src=$PWD/libs,dst=/probe/libs,readonly" \
     --workdir /app --entrypoint python \
     "$image" "$@"

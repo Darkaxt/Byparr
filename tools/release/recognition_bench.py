@@ -435,10 +435,13 @@ def verdict_exit_code(verdict: Verdict) -> int:
     return EXIT_FAILED
 
 
-def _fmt_num(val: float | None, decimals: int = 1) -> str:
+def _fmt_num(val: float | None, decimals: int | None = None) -> str:
     if val is None:
         return "-"
-    return f"{val:.{decimals}f}"
+    if decimals is not None:
+        return f"{val:.{decimals}f}"
+    prec = 2 if abs(val) < 10.0 else 1  # noqa: PLR2004
+    return f"{val:.{prec}f}"
 
 
 def format_worker_table(rows: Sequence[WorkerRow]) -> str:

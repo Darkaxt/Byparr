@@ -147,6 +147,7 @@ def test_recognition_sh_matches_compose_overlay_limits() -> None:
     for flag in expected_flags:
         assert flag in script, f"Missing {flag!r} in recognition.sh"
     assert "PYTEST_ADDOPTS=--noconftest" in script
+    assert '--mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly"' in script
     assert "WORKER_ENGINE=" in script
     assert "WORKER_THREADS=" in script
     assert "RECOGNITION_NAME:-byparr-recognition-cand" in script

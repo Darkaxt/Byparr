@@ -20,11 +20,11 @@ tar xf "$work/source.tar" -C "$work/build"
 (cd "$work/build" && python -B tools/http_wheels.py http-wheels --arch amd64 > /dev/null)
 if [ -f "$work/build/recognition_worker/uv.lock" ]; then
   mkdir -p "$work/build/recognition-wheels"
-  uv export --locked --no-dev --no-emit-project \
+  uv export --quiet --locked --no-dev --no-emit-project \
     --project "$work/build/recognition_worker" \
     --format requirements-txt \
-    -o "$work/build/recognition-wheels/requirements.txt"
-  python -m pip download \
+    -o "$work/build/recognition-wheels/requirements.txt" > /dev/null
+  PIP_DISABLE_PIP_VERSION_CHECK=1 python -m pip download \
     --no-deps \
     --only-binary=:all: \
     --platform manylinux_2_17_x86_64 \

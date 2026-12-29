@@ -203,6 +203,23 @@ def test_markdown_tables_render_three_decimal_cpu() -> None:
     )
     assert "| classify-4-small | 2 | 5 | 12.3 | 18.9 | 0.025 | 210.5 |" in w_table
 
+    s_table = rb.format_service_table(
+        [
+            rb.ServiceRow(
+                endpoint="/ready",
+                state="unavailable",
+                metric="median",
+                value=2.21,
+                off_value=2.14,
+                diff_pct=3.3,
+                off_noise_pct=1.2,
+                tolerance="+/-5%",
+                verdict="passed",
+            )
+        ]
+    )
+    assert "| /ready | unavailable | median | 2.21 | 2.14 | +3.3% |" in s_table
+
 
 def test_interleaved_rotates_and_discards_warmup() -> None:
     """Interleaved runner rotates state order each round and discards warmup."""
@@ -270,9 +287,16 @@ def test_local_mock_benchmark_runs_over_real_http() -> None:
         )
     )
     assert result["mode"] == "service-http"
+    assert result["request_failures"] == 0
     assert result["busy_recognition_completed"] >= 5
     assert result["busy_recognition_failures"] == 0
-    assert result["verdict"] in {"passed", "not decidable"}
+    checks = {
+        row["endpoint"]: row["verdict"]
+        for row in result["service_rows"]
+        if row["metric"] == "check"
+    }
+    assert checks["busy load (/v1/recognize)"] == "passed"
+    assert checks["/ready idle (busy)"] == "passed"
     assert "| /ready |" in result["table"]
     assert "| /v1 (http) |" in result["table"]
     assert "| /v1/relay |" in result["table"]
