@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Annotated, Literal
@@ -36,6 +37,7 @@ Reason = Literal["low_score", "small_margin", "task", "format"]
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _WEBP_HEADER_LEN = 12
+_TIMEOUT_RE = re.compile(r"^[0-9]{1,5}$")
 
 
 class ContractError(Exception):
@@ -150,7 +152,7 @@ def parse_timeout_ms(raw: str | None) -> int:
     if raw is None:
         return DEFAULT_TIMEOUT_MS
     stripped = raw.strip()
-    if not stripped or not stripped.isdigit():
+    if not _TIMEOUT_RE.fullmatch(stripped):
         msg = f"X-Timeout-Ms must be an integer between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS}"
         raise ContractError(422, "X-Timeout-Ms", msg)
     value = int(stripped)

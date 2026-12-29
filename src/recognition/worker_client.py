@@ -23,8 +23,14 @@ from src.recognition.backends import (
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 64 * 1024
 CANCEL_GRACE_SECONDS = 5.0
+_DEADLINE_EOF_WINDOW = 0.1
+_CLOSE_GRACE_SECONDS = 0.2
 _MAX_PORT = 65535
 _HEADER = struct.Struct("!I")
+
+
+class _EmptyEOFError(Exception):
+    """Worker closed the connection before sending any response byte."""
 
 
 def parse_address(address: str) -> tuple[str, str, int]:
@@ -74,15 +80,21 @@ async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
     """Read and validate one length-prefixed JSON frame."""
     try:
         raw_len = await reader.readexactly(_HEADER.size)
-    except (asyncio.IncompleteReadError, OSError) as error:
+    except asyncio.IncompleteReadError as error:
+        if not error.partial:
+            raise _EmptyEOFError from error
         raise BackendInvalid from error
+    except OSError as error:
+        raise BackendUnavailable from error
     (length,) = _HEADER.unpack(raw_len)
     if length == 0 or length > MAX_FRAME_BYTES:
         raise BackendInvalid
     try:
         raw_body = await reader.readexactly(length)
-    except (asyncio.IncompleteReadError, OSError) as error:
+    except asyncio.IncompleteReadError as error:
         raise BackendInvalid from error
+    except OSError as error:
+        raise BackendUnavailable from error
     try:
         data = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -94,11 +106,21 @@ async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
     return data
 
 
-async def _close_writer(writer: asyncio.StreamWriter) -> None:
-    """Close a StreamWriter cleanly without propagating transport errors."""
+async def _close_writer(
+    writer: asyncio.StreamWriter, *, force: bool = False
+) -> None:
+    """Close a StreamWriter cleanly, aborting if forced or if close stalls."""
+    if force:
+        writer.transport.abort()
+        return
     writer.close()
-    with contextlib.suppress(OSError, asyncio.CancelledError):
-        await writer.wait_closed()
+    try:
+        async with asyncio.timeout(_CLOSE_GRACE_SECONDS):
+            await writer.wait_closed()
+    except TimeoutError:
+        writer.transport.abort()
+    except OSError:
+        pass
 
 
 class WorkerClient:
@@ -146,6 +168,8 @@ class WorkerClient:
                     reader, writer = await asyncio.open_connection(
                         self._host_or_path, self._port
                     )
+        except TimeoutError:
+            raise
         except OSError as error:
             raise BackendUnavailable from error
         self._open_writers.add(writer)
@@ -160,21 +184,23 @@ class WorkerClient:
         writer: asyncio.StreamWriter,
     ) -> None:
         """Half-close and wait up to cancel_grace for the worker to close."""
+        force_abort = False
         try:
-            if writer.can_write_eof():
-                with contextlib.suppress(OSError):
-                    writer.write_eof()
-                    await writer.drain()
             async with asyncio.timeout(self._cancel_grace):
+                if writer.can_write_eof():
+                    with contextlib.suppress(OSError):
+                        writer.write_eof()
+                        await writer.drain()
                 while await reader.read(4096):
                     pass
         except TimeoutError:
             self._unhealthy = True
+            force_abort = True
         except OSError:
-            pass
+            force_abort = True
         finally:
             self._release_writer(writer)
-            await _close_writer(writer)
+            await _close_writer(writer, force=force_abort)
 
     def _schedule_cancel_cleanup(
         self,
@@ -188,13 +214,15 @@ class WorkerClient:
     async def probe(self, budget: float = 1.0) -> ProbeResult:
         """Query the worker's live state; a fresh 'ok' clears unhealthy state."""
         writer: asyncio.StreamWriter | None = None
+        force_abort = False
         try:
             async with asyncio.timeout(budget):
                 reader, writer = await self._connect(budget)
                 writer.write(encode_frame({"v": PROTOCOL_VERSION, "op": "probe"}))
                 await writer.drain()
                 frame = await read_frame(reader)
-        except (TimeoutError, OSError, BackendUnavailable, BackendInvalid):
+        except (TimeoutError, OSError, _EmptyEOFError, BackendUnavailable, BackendInvalid):
+            force_abort = True
             return ProbeResult(
                 state="unavailable",
                 name=self.name,
@@ -204,7 +232,7 @@ class WorkerClient:
         finally:
             if writer is not None:
                 self._release_writer(writer)
-                await _close_writer(writer)
+                await _close_writer(writer, force=force_abort)
 
         status = frame.get("status")
         state_map: dict[str, BackendState] = {
@@ -246,9 +274,13 @@ class WorkerClient:
     ) -> BackendResult:
         """Send one recognition job over a dedicated connection."""
         if self._unhealthy:
-            raise BackendUnavailable
+            probe_budget = min(1.0, deadline.require())
+            probe_result = await self.probe(budget=probe_budget)
+            if probe_result.state != "ready" or self._unhealthy:
+                raise BackendUnavailable
         reader, writer = await self._connect(deadline.require())
         handed_off = False
+        force_abort = False
         try:
             async with asyncio.timeout(deadline.require()):
                 deadline_ms = max(1, int(deadline.require() * 1000))
@@ -271,12 +303,18 @@ class WorkerClient:
             handed_off = True
             self._schedule_cancel_cleanup(reader, writer)
             raise
+        except _EmptyEOFError:
+            force_abort = True
+            if deadline.remaining() <= _DEADLINE_EOF_WINDOW:
+                raise TimeoutError from None
+            raise BackendUnavailable from None
         except OSError as error:
+            force_abort = True
             raise BackendUnavailable from error
         finally:
             if not handed_off:
                 self._release_writer(writer)
-                await _close_writer(writer)
+                await _close_writer(writer, force=force_abort)
 
         return self._parse_result(frame)
 
@@ -304,11 +342,11 @@ class WorkerClient:
         raise BackendInvalid
 
     async def close(self) -> None:
-        """Close all open connections and wait for any pending cancel cleanup."""
+        """Abort all open connections and cancel any pending cancel cleanup."""
         writers = list(self._open_writers)
         self._open_writers.clear()
         for writer in writers:
-            await _close_writer(writer)
+            await _close_writer(writer, force=True)
         task = self._cleanup_task
         if task is not None and not task.done():
             task.cancel()

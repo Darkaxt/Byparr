@@ -42,6 +42,19 @@ from src.recognition.contracts import (
 PROBE_TIMEOUT_SECONDS = 1.0
 PROBE_CACHE_SECONDS = 10.0
 
+_SAFE_VALIDATION_MESSAGES: dict[str, str] = {
+    "union_tag_invalid": "Unsupported task",
+    "union_tag_not_found": "Field required",
+    "extra_forbidden": "Extra inputs are not permitted",
+    "missing": "Field required",
+    "string_type": "Input should be a valid string",
+    "list_type": "Input should be a valid list",
+    "float_type": "Input should be a valid number",
+    "float_parsing": "Input should be a valid number",
+    "greater_than_equal": "Value is below the allowed minimum",
+    "less_than_equal": "Value exceeds the allowed maximum",
+}
+
 
 class _BodyTooLargeError(Exception):
     """Raised when the request body exceeds MAX_RECOGNIZE_BODY_BYTES."""
@@ -153,7 +166,8 @@ class RecognitionService:
         self.backend = backend
         self.admission = HTTPAdmission(limit=1, queue_limit=queue_limit)
         self._clock = clock
-        self._probe_cache: tuple[float, ProbeResult] | None = None
+        self._probe_cache: tuple[float, bool, ProbeResult] | None = None
+        self._probe_task: asyncio.Task[ProbeResult] | None = None
         self._release_tasks: set[asyncio.Task[None]] = set()
 
     def begin_shutdown(self) -> None:
@@ -178,21 +192,23 @@ class RecognitionService:
             await asyncio.gather(*self._release_tasks, return_exceptions=True)
 
     async def probe_status(self) -> dict[str, object]:
-        """Return /ready recognition block using a 1s probe cached for 10s."""
+        """Return /ready recognition block using a single-flight 1s probe cached for 10s."""
         now = self._clock()
         unhealthy = bool(getattr(self.backend, "unhealthy", False))
         if (
-            not unhealthy
-            and self._probe_cache is not None
+            self._probe_cache is not None
             and (now - self._probe_cache[0]) < PROBE_CACHE_SECONDS
+            and (not unhealthy or self._probe_cache[1])
         ):
-            result = self._probe_cache[1]
+            result = self._probe_cache[2]
         else:
-            result = await self.backend.probe(budget=PROBE_TIMEOUT_SECONDS)
-            if not getattr(self.backend, "unhealthy", False):
-                self._probe_cache = (self._clock(), result)
-            else:
-                self._probe_cache = None
+            if self._probe_task is None or self._probe_task.done():
+                self._probe_task = asyncio.create_task(
+                    self.backend.probe(budget=PROBE_TIMEOUT_SECONDS)
+                )
+            result = await asyncio.shield(self._probe_task)
+            still_unhealthy = bool(getattr(self.backend, "unhealthy", False))
+            self._probe_cache = (self._clock(), still_unhealthy, result)
         return {
             "backend": result.name,
             "state": result.state,
@@ -338,7 +354,7 @@ class RecognitionService:
     ) -> ClassifyRequest | SimilarityRequest:
         try:
             payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
             raise ContractError(422, "body", "Request body must be valid JSON") from None
         if not isinstance(payload, dict):
             raise ContractError(422, "body", "Request body must be a JSON object")
@@ -346,8 +362,17 @@ class RecognitionService:
             return RECOGNIZE_REQUEST_ADAPTER.validate_python(payload)
         except ValidationError as error:
             first = error.errors()[0]
-            loc = ".".join(str(part) for part in first.get("loc", ("body",)))
-            msg = str(first.get("msg", "Invalid field"))
+            raw_loc = first.get("loc", ("body",))
+            loc = ".".join(
+                str(part)
+                for part in raw_loc
+                if isinstance(part, int) or part in {"task", "image", "labels", "candidates", "minScore", "minMargin", "body"}
+            ) or "body"
+            err_type = str(first.get("type", ""))
+            if err_type == "value_error":
+                msg = str(first.get("msg", "Invalid field")).removeprefix("Value error, ")
+            else:
+                msg = _SAFE_VALIDATION_MESSAGES.get(err_type, "Invalid field")
             raise ContractError(422, loc, msg) from None
 
     def _decode_images(

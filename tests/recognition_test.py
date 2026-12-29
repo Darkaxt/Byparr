@@ -596,3 +596,169 @@ def test_mock_backend_from_file(tmp_path: Path) -> None:
     assert r.status_code == 200
     assert r.json()["outcome"] == "recognized"
     assert MAX_RECOGNIZE_BODY_BYTES < 8 * 1024 * 1024
+
+
+def test_malformed_json_and_secret_redaction() -> None:
+    """Items 6, 7, 8: deep JSON, huge int, unicode superscript timeout, and no secret in 422s."""
+    service = RecognitionService(MockBackend())
+    client = TestClient(_make_app(service))
+
+    # Item 8: unicode digit and huge digit string -> 422, never 500
+    from src.recognition.contracts import ContractError, parse_timeout_ms
+
+    with pytest.raises(ContractError) as exc_info:
+        parse_timeout_ms("²")
+    assert exc_info.value.status_code == 422
+
+    for bad_timeout in ("9" * 5000, "-1", "1000.5"):
+        r = client.post(
+            "/v1/recognize",
+            headers={"X-Timeout-Ms": bad_timeout},
+            json={"task": "classify", "image": _b64(PNG_A), "labels": ["a", "b"]},
+        )
+        assert r.status_code == 422
+
+    # Item 6: deep nesting (RecursionError) and >4300-digit int (ValueError) -> 422
+    deep = "[" * 2000 + "]" * 2000
+    r = client.post("/v1/recognize", content=deep.encode("utf-8"))
+    assert r.status_code == 422
+
+    huge_int = '{"task":"classify","minScore":' + ("9" * 5000) + "}"
+    r = client.post("/v1/recognize", content=huge_int.encode("utf-8"))
+    assert r.status_code == 422
+
+    # Item 7: secret in any invalid field must never appear in 422 response
+    secret = "TOP-SECRET-VALUE-42"
+    cases = [
+        {"task": secret, "image": _b64(PNG_A), "labels": ["a", "b"]},
+        {"task": "classify", "image": _b64(PNG_A), "labels": [secret * 10, "b"]},
+        {"task": "classify", "image": _b64(PNG_A), "labels": [secret, secret]},
+        {"task": "classify", "image": _b64(PNG_A), "labels": ["a", "b"], "minScore": secret},
+        {"task": "classify", "image": _b64(PNG_A), "labels": ["a", "b"], secret: 1},
+    ]
+    for body in cases:
+        r = client.post("/v1/recognize", json=body)
+        assert r.status_code == 422
+        assert secret not in r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["mock", "worker"])
+async def test_full_r25_and_r27_matrix_both_backends(mode: str) -> None:
+    """Item 9: full R2.5 and R2.7 matrix (408, 413, 422, 499, 502, 503) over mock and worker."""
+    slow_started = asyncio.Event()
+    slow_release = asyncio.Event()
+
+    async def worker_handler(frame: dict[str, Any], images: list[bytes], reader, _writer):
+        if frame["op"] == "probe":
+            return {"v": 1, "status": "ok", "name": "fake", "model": "f1", "tasks": ["classify", "similarity"]}
+        img = images[0]
+        if img == PNG_A and frame["task"] == "classify":
+            return {"v": 1, "status": "ok", "name": "fake", "model": "f1", "scores": [0.85, 0.2]}
+        if img == PNG_A and frame["task"] == "similarity":
+            return {"v": 1, "status": "ok", "name": "fake", "model": "f1", "scores": [0.6]}
+        if img == JPEG_A:
+            return {"v": 1, "status": "ok", "name": "fake", "model": "f1", "scores": [0.7, 0.65]}
+        if img == WEBP_A:
+            return {"v": 1, "status": "bad_image"}
+        if img == PNG_B and frame["labels"] == ["slow", "b"]:
+            slow_started.set()
+            await asyncio.wait_for(reader.read(), timeout=3.0)
+            return None
+        if img == PNG_B and frame["labels"] == ["bad", "b"]:
+            return {"v": 1, "status": "ok", "name": "fake", "model": "f1", "scores": [1.5, 0.0]}
+        if img == PNG_B and frame["labels"] == ["busy", "b"]:
+            return {"v": 1, "status": "busy"}
+        return {"v": 1, "status": "ok", "name": "fake", "model": "f1", "scores": [0.0, 0.0]}
+
+    class _SlowMock(MockBackend):
+        async def recognize(self, task, images, labels, deadline):
+            if images[0] == PNG_B and labels == ["slow", "b"]:
+                slow_started.set()
+                async with asyncio.timeout(deadline.require()):
+                    await slow_release.wait()
+            if images[0] == PNG_B and labels == ["bad", "b"]:
+                return await super().recognize(task, [PNG_B, PNG_A], labels, deadline)
+            if images[0] == PNG_B and labels == ["busy", "b"]:
+                raise BackendUnavailable
+            return await super().recognize(task, images, labels, deadline)
+
+    from src.recognition.backends import BackendUnavailable
+
+    worker_ctx = _FakeWorker(worker_handler) if mode == "worker" else None
+    if worker_ctx is not None:
+        worker = await worker_ctx.__aenter__()
+        backend = WorkerClient(worker.address, cancel_grace=1.0)
+    else:
+        table = {
+            hashlib.sha256(PNG_A).hexdigest(): {"scores": [0.85, 0.2]},
+            hashlib.sha256(JPEG_A).hexdigest(): {"scores": [0.7, 0.65]},
+            hashlib.sha256(WEBP_A).hexdigest(): {"error": "unreadable"},
+            image_key([PNG_A, PNG_B]): {"scores": [0.6]},
+            image_key([PNG_B, PNG_A]): {"error": "malformed", "scores": [1.5, 0.0]},
+        }
+        backend = _SlowMock(table=table)
+
+    service = RecognitionService(backend, queue_limit=1)
+    app = _make_app(service)
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 200 recognized, uncertain, unsupported(format)
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(PNG_A), "labels": ["a", "b"]})).json()["outcome"] == "recognized"
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(JPEG_A), "labels": ["a", "b"]})).json()["reason"] == "small_margin"
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(BAD_SIG), "labels": ["a", "b"]})).json()["reason"] == "format"
+            # 422 bad image, 502 malformed scores, 503 busy/unavailable, 413 too large
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(WEBP_A), "labels": ["a", "b"]})).status_code == 422
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(PNG_B), "labels": ["bad", "b"]})).status_code == 502
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(PNG_B), "labels": ["busy", "b"]})).status_code == 503
+            big_png = b"\x89PNG\r\n\x1a\n" + (b"x" * MAX_IMAGE_BYTES)
+            assert (await client.post("/v1/recognize", json={"task": "classify", "image": _b64(big_png), "labels": ["a", "b"]})).status_code == 413
+            # 408 deadline
+            r408 = await client.post(
+                "/v1/recognize",
+                headers={"X-Timeout-Ms": "1000"},
+                json={"task": "classify", "image": _b64(PNG_B), "labels": ["slow", "b"]},
+            )
+            assert r408.status_code == 408
+            await asyncio.wait_for(service.wait_idle(), timeout=2.0)
+
+        # 499 caller disconnects while running -> slot free -> next request works
+        slow_started.clear()
+        payload = json.dumps({"task": "classify", "image": _b64(PNG_B), "labels": ["slow", "b"]}).encode("utf-8")
+        sent_body = False
+        disconnect_now = asyncio.Event()
+
+        async def disconnect_receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await disconnect_now.wait()
+            return {"type": "http.disconnect"}
+
+        sent_msgs: list[dict[str, Any]] = []
+        task = asyncio.create_task(
+            app(
+                {"type": "http", "method": "POST", "path": "/v1/recognize", "headers": [], "query_string": b""},
+                disconnect_receive,
+                lambda m: asyncio.sleep(0, result=sent_msgs.append(m)),
+            )
+        )
+        await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+        disconnect_now.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert sent_msgs[0]["status"] == 499
+        await asyncio.wait_for(service.wait_idle(), timeout=2.0)
+        assert service.admission.active == 0
+
+        # Next request works
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_next = await client.post("/v1/recognize", json={"task": "classify", "image": _b64(PNG_A), "labels": ["a", "b"]})
+            assert r_next.status_code == 200
+            assert r_next.json()["outcome"] == "recognized"
+    finally:
+        slow_release.set()
+        await service.close()
+        if worker_ctx is not None:
+            await worker_ctx.__aexit__(None, None, None)
