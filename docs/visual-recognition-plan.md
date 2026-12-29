@@ -51,8 +51,8 @@ cancels.
   R2.5, thresholds at their exact value, malformed scores and unreadable images. A short
   deadline while queued and in mid-upload, and a caller leaving at each step. With an
   engine that ignores cancellation: caller gone, deadline, restart between probe and
-  job, a job right after, a worker that closes late or never, and a partial frame; the 408
-  is on time in each; the old process has ended before the next job starts.
+  job, a job right after, a worker that closes late or never, and a partial frame; a
+  408 is on time, and 499 and 503 stay distinct from it; the old process has ended before the next job starts.
 
 ## Stage 3: real engine and worker image (R4.1 to R4.3, benchmarks of R7.3)
 
