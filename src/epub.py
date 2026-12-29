@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import StreamingResponse
 
 from src.admission import wait_for_disconnect
-from src.utils import BrowserDepClass, get_browser
+from src.utils import BrowserDepClass, browser_admission, get_browser
 
 LIMIT = 32 << 20
 CHUNK = 48 << 10
@@ -226,6 +226,8 @@ _MAX_STAGED = 3
 
 
 async def _scratch() -> AsyncIterator[tuple[Path, ExitStack]]:
+    if browser_admission.closing:
+        raise HTTPException(503, "Service is shutting down")
     if len(_STAGED) >= _MAX_STAGED:
         raise HTTPException(503, "EPUB staging busy")
     with TemporaryDirectory(prefix="epub-") as name:

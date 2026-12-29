@@ -2,6 +2,7 @@ services:
   byparr:
     image: ghcr.io/thephaseless/byparr:latest
     restart: unless-stopped
+    stop_grace_period: 165s
     # environment:
     #   LOG_LEVEL: debug
     build:

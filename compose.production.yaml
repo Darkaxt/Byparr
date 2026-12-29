@@ -3,6 +3,7 @@ services:
     image: sha256:89bddd2c70bb9e494231550ee1cb7688ba458e9292e68134232649562e422c8a
     container_name: byparr
     restart: unless-stopped
+    stop_grace_period: 165s
     cpus: 1.0
     mem_limit: 2g
     memswap_limit: 2g

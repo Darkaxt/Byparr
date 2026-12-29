@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     owui_api_key: str | None = None
     browser_locale: str | None = None
     browser_queue_limit: int = Field(default=16, ge=1, le=64)
+    shutdown_grace_seconds: int = Field(default=90, ge=1, le=120)
+    shutdown_cleanup_seconds: int = Field(default=45, ge=1, le=120)
+    shutdown_hard_seconds: int = Field(default=150, ge=1, le=300)
 
 
 settings = Settings()
@@ -42,3 +45,6 @@ RETURN_ONLY_COOKIES = settings.return_only_cookies
 OWUI_API_KEY = settings.owui_api_key
 BROWSER_LOCALE = settings.browser_locale
 BROWSER_QUEUE_LIMIT = settings.browser_queue_limit
+SHUTDOWN_GRACE_SECONDS = settings.shutdown_grace_seconds
+SHUTDOWN_CLEANUP_SECONDS = settings.shutdown_cleanup_seconds
+SHUTDOWN_HARD_SECONDS = settings.shutdown_hard_seconds

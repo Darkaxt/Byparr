@@ -53,6 +53,9 @@ class TimeoutTimer(BaseModel):
 
 MIN_WAIT_MS = 1.0
 CLOSE_SECONDS = 60
+# Two sequential guards (context close + browser exit) must fit inside the
+# 45-second shutdown cleanup budget.
+SHUTDOWN_CLOSE_SECONDS = 20
 
 
 @contextmanager
@@ -68,7 +71,8 @@ def limited_close():
         logger.critical("The browser did not close; restarting the service")
         os._exit(1)
 
-    timer = asyncio.get_running_loop().call_later(CLOSE_SECONDS, give_up)
+    seconds = SHUTDOWN_CLOSE_SECONDS if browser_admission.closing else CLOSE_SECONDS
+    timer = asyncio.get_running_loop().call_later(seconds, give_up)
     try:
         yield
     finally:

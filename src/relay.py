@@ -186,6 +186,15 @@ class Clearances:
         self._sites: OrderedDict[str, Clearance] = OrderedDict()
         self._solves: dict[str, _Solve] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._closing = False
+
+    def begin_shutdown(self) -> None:
+        """Stop starting or joining new clearance solves during shutdown."""
+        self._closing = True
+
+    def reset(self) -> None:
+        """Re-open clearance solves for a fresh server lifespan."""
+        self._closing = False
 
     def find(self, host: str) -> Clearance | None:
         """Return the most specific clearance whose cookie covers this host."""
@@ -230,7 +239,7 @@ class Clearances:
 
     async def refresh(self, target: ParsedURL, deadline: Deadline) -> None:
         """Join or start this host's solve; stop it once nobody waits for it."""
-        if self.waiting >= MAX_WAITERS:
+        if self._closing or self.waiting >= MAX_WAITERS:
             raise HTTPPolicyError(ErrorKind.BUSY)
         host = target.origin[1]
         solve = self._solves.get(host) or self._start(host, target.url)

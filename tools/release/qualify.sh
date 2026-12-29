@@ -39,10 +39,10 @@ live() {
   return $result
 }
 
-expected="relay suite transport_modes_integration live"
+expected="relay suite transport_modes_integration shutdown_integration live"
 run relay suite tests/relay_test.py &
 run suite suite tests --ignore tests/relay_test.py &
-fixtures transport_modes_integration &
+fixtures transport_modes_integration shutdown_integration &
 (run live live) &
 wait
 if [ "$1" = all ]; then

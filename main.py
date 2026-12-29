@@ -2,26 +2,112 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import socket
 import sys
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 
-from src.consts import HOST, LOG_LEVEL, PORT, VERSION
+from src.consts import (
+    HOST,
+    LOG_LEVEL,
+    PORT,
+    SHUTDOWN_CLEANUP_SECONDS,
+    SHUTDOWN_GRACE_SECONDS,
+    SHUTDOWN_HARD_SECONDS,
+    VERSION,
+)
 from src.endpoints import health_check, router
 from src.errors import install
+from src.http_transport import http_admission
 from src.middlewares import LimitBody, LogRequest
 from src.owui import router as owui_router
+from src.relay import clearances, relay_admission
 from src.relay import router as relay_router
-from src.utils import get_browser, logger
+from src.utils import browser_admission, get_browser, logger
 
 LOG_LEVEL_NAME = logging.getLevelName(LOG_LEVEL).lower()
 
 logger.info("Using version %s", VERSION)
 logger.info("Log level set to %s", LOG_LEVEL_NAME)
 
-app = FastAPI(debug=LOG_LEVEL == logging.DEBUG, log_level=LOG_LEVEL)
+_ADMISSIONS = (browser_admission, http_admission, relay_admission)
+_hard_exit_timer: list[threading.Timer] = []
+
+
+def _force_exit() -> None:
+    """End the process if shutdown exceeds the hard budget."""
+    logger.critical("Shutdown exceeded %ds hard limit; exiting", SHUTDOWN_HARD_SECONDS)
+    os._exit(1)
+
+
+def _cancel_hard_exit() -> None:
+    """Disarm the hard-exit timer once shutdown finishes cleanly."""
+    while _hard_exit_timer:
+        _hard_exit_timer.pop().cancel()
+
+
+def begin_shutdown(*, arm_hard_exit: bool = False) -> None:
+    """Stop accepting new or queued work across all admissions."""
+    if arm_hard_exit and not _hard_exit_timer:
+        timer = threading.Timer(SHUTDOWN_HARD_SECONDS, _force_exit)
+        timer.daemon = True
+        timer.start()
+        _hard_exit_timer.append(timer)
+    for admission in _ADMISSIONS:
+        admission.begin_shutdown()
+    clearances.begin_shutdown()
+
+
+def reset_shutdown() -> None:
+    """Re-open all admissions after a finished lifespan or between tests."""
+    _cancel_hard_exit()
+    for admission in _ADMISSIONS:
+        admission.reset()
+    clearances.reset()
+
+
+async def wait_for_cleanup(limit: float = SHUTDOWN_CLEANUP_SECONDS) -> None:
+    """Wait for active requests to finish closing browsers and HTTP sessions."""
+    try:
+        async with asyncio.timeout(limit):
+            for admission in _ADMISSIONS:
+                await admission.wait_idle()
+    except TimeoutError:
+        logger.warning("Timed out waiting for active work to finish closing")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Manage startup and graceful shutdown cleanup."""
+    reset_shutdown()
+    try:
+        yield
+    finally:
+        begin_shutdown()
+        await wait_for_cleanup()
+        reset_shutdown()
+
+
+class GracefulServer(uvicorn.Server):
+    """Drop queued work as soon as shutdown starts, before waiting on active tasks."""
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """Close admissions immediately, then run uvicorn's graceful shutdown."""
+        begin_shutdown(arm_hard_exit=True)
+        await super().shutdown(sockets=sockets)
+
+
+app = FastAPI(
+    debug=LOG_LEVEL == logging.DEBUG,
+    log_level=LOG_LEVEL,
+    lifespan=lifespan,
+)
 app.add_middleware(GZipMiddleware)
 app.add_middleware(LogRequest)
 app.add_middleware(LimitBody)  # outermost: before anything reads the body
@@ -38,6 +124,18 @@ async def init():
         await health_check(browser)
 
 
+def run_server() -> None:
+    """Run the ASGI server with graceful shutdown enabled."""
+    config = uvicorn.Config(
+        app,
+        host=HOST,
+        port=PORT,
+        log_level=LOG_LEVEL_NAME,
+        timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS,
+    )
+    GracefulServer(config).run()
+
+
 if __name__ == "__main__":
     # Check for --init flag to run the app in development mode
     if "--init" in sys.argv:
@@ -47,4 +145,4 @@ if __name__ == "__main__":
         loop.run_until_complete(init())
         logger.info("Initialization complete.")
     else:
-        uvicorn.run(app, host=HOST, port=PORT, log_level=LOG_LEVEL_NAME)
+        run_server()

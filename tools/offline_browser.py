@@ -31,6 +31,7 @@ FIXTURES = (
     "challenge_classification_integration",
     "javascript_interstitial_integration",
     "transport_modes_integration",
+    "shutdown_integration",
 )
 
 
@@ -75,7 +76,14 @@ def offline_browser(binary: Path, *, true_headless: bool = False):
             "discover_egress_ip",
             side_effect=AssertionError("External IP discovery forbidden"),
         ) as discovery,
-        patch.dict(os.environ, {"INVPW_TRUE_HEADLESS": "1" if true_headless else "0"}),
+        patch.dict(
+            os.environ,
+            {
+                "INVPW_TRUE_HEADLESS": "1" if true_headless else "0",
+                "BYPARR_OFFLINE_BINARY": str(binary),
+                "BYPARR_OFFLINE_TRUE_HEADLESS": "1" if true_headless else "0",
+            },
+        ),
     ):
         try:
             yield launches

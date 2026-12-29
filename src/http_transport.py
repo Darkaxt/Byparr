@@ -3,6 +3,7 @@
 import asyncio
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -43,11 +44,30 @@ class HTTPAdmission:
         if limit < 1 or queue_limit < 0:
             message = "Invalid HTTP admission limits"
             raise ValueError(message)
-        self._slots = asyncio.Semaphore(limit)
         self.limit = limit
         self.queue_limit = queue_limit
-        self._active: dict[object, str | None] = {}
-        self._waiting: dict[object, str | None] = {}
+        self._active: dict[asyncio.Future[None], str | None] = {}
+        self._waiting: dict[asyncio.Future[None], str | None] = {}
+        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._closing = False
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    def begin_shutdown(self) -> None:
+        """Stop admitting HTTP work and reject every queued waiter immediately."""
+        self._closing = True
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_exception(HTTPPolicyError(ErrorKind.BUSY))
+
+    def reset(self) -> None:
+        """Re-open admission for a fresh server lifespan."""
+        self._closing = False
+
+    async def wait_idle(self) -> None:
+        """Wait until all active HTTP sessions have closed."""
+        await self._idle.wait()
 
     @property
     def active(self) -> int:
@@ -79,26 +99,58 @@ class HTTPAdmission:
             "transport": "http",
         }
 
+    def _release(self, ticket: asyncio.Future[None]) -> None:
+        """Free an active slot and wake the next waiter if not shutting down."""
+        self._active.pop(ticket, None)
+        if not self._closing:
+            while self._waiters and len(self._active) < self.limit:
+                next_ticket = self._waiters.popleft()
+                if not next_ticket.done():
+                    self._active[next_ticket] = self._waiting.get(next_ticket)
+                    next_ticket.set_result(None)
+                    break
+        if not self._active:
+            self._idle.set()
+
+    def _discard_waiter(self, ticket: asyncio.Future[None]) -> None:
+        """Clean up a queued ticket after timeout, cancellation or shutdown."""
+        if ticket in self._waiters:
+            self._waiters.remove(ticket)
+        if ticket in self._active:
+            self._release(ticket)
+        elif not ticket.done():
+            ticket.cancel()
+
     @asynccontextmanager
     async def transaction(self, deadline: Deadline, request_id: str | None = None):
         """Acquire and release one slot, bounded by the shared deadline."""
-        if self._slots.locked() and self.waiting >= self.queue_limit:
+        if self._closing:
             raise HTTPPolicyError(ErrorKind.BUSY)
-        ticket = object()
-        self._waiting[ticket] = request_id
-        try:
-            async with asyncio.timeout(deadline.require()):
-                await self._slots.acquire()
-        except TimeoutError:
-            raise HTTPPolicyError(ErrorKind.DEADLINE) from None
-        finally:
-            del self._waiting[ticket]
-        self._active[ticket] = request_id
+        ticket: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        if len(self._active) < self.limit:
+            self._active[ticket] = request_id
+            self._idle.clear()
+            ticket.set_result(None)
+        else:
+            if self.waiting >= self.queue_limit:
+                raise HTTPPolicyError(ErrorKind.BUSY)
+            self._waiting[ticket] = request_id
+            self._waiters.append(ticket)
+            try:
+                async with asyncio.timeout(deadline.require()):
+                    await asyncio.shield(ticket)
+            except TimeoutError:
+                self._discard_waiter(ticket)
+                raise HTTPPolicyError(ErrorKind.DEADLINE) from None
+            except BaseException:
+                self._discard_waiter(ticket)
+                raise
+            finally:
+                self._waiting.pop(ticket, None)
         try:
             yield
         finally:
-            del self._active[ticket]
-            self._slots.release()
+            self._release(ticket)
 
     def status(self) -> dict[str, int]:
         """Report only the aggregate HTTP queue counts."""

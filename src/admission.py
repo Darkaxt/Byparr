@@ -81,6 +81,30 @@ class BrowserAdmission:
         self.owner: asyncio.Future | None = None
         self.waiters: deque[asyncio.Future] = deque()
         self.requests: dict[str, asyncio.Future] = {}
+        self._closing = False
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    @property
+    def closing(self) -> bool:
+        """Whether shutdown has started and new admissions are refused."""
+        return self._closing
+
+    def begin_shutdown(self) -> None:
+        """Stop admitting work and reject every queued waiter immediately."""
+        self._closing = True
+        while self.waiters:
+            waiter = self.waiters.popleft()
+            if not waiter.done():
+                waiter.set_exception(HTTPException(503, "Service is shutting down"))
+
+    def reset(self) -> None:
+        """Re-open admission for a fresh server lifespan."""
+        self._closing = False
+
+    async def wait_idle(self) -> None:
+        """Wait until the active browser owner has finished closing."""
+        await self._idle.wait()
 
     def feedback(self, request_id: str) -> dict[str, str | int] | None:
         """Read current ownership/position atomically, with no browser or history."""
@@ -88,6 +112,8 @@ class BrowserAdmission:
         if ticket is None:
             return None
         active = ticket is self.owner
+        if not active and ticket not in self.waiters:
+            return None
         return {
             "requestId": request_id,
             "state": "active" if active else "queued",
@@ -106,6 +132,8 @@ class BrowserAdmission:
 
     def enter(self, request_id: str | None = None) -> asyncio.Future:
         """Register atomically before yielding control to another request."""
+        if self._closing:
+            raise HTTPException(503, "Service is shutting down")
         if request_id is not None and request_id in self.requests:
             raise HTTPException(409, "Request ID already active or queued")
         if self.owner is not None and len(self.waiters) >= self.limit:
@@ -115,6 +143,7 @@ class BrowserAdmission:
         ticket = asyncio.get_running_loop().create_future()
         if self.owner is None:
             self.owner = ticket
+            self._idle.clear()
             ticket.set_result(None)
         else:
             self.waiters.append(ticket)
@@ -125,12 +154,19 @@ class BrowserAdmission:
     def leave(self, ticket: asyncio.Future) -> None:
         """Remove a waiter or hand ownership directly to the oldest waiter."""
         if ticket is self.owner:
-            self.owner = self.waiters.popleft() if self.waiters else None
-            if self.owner is not None:
+            if self._closing:
+                self.owner = None
+            else:
+                self.owner = self.waiters.popleft() if self.waiters else None
+            if self.owner is None:
+                self._idle.set()
+            else:
                 self.owner.set_result(None)
         else:
-            self.waiters.remove(ticket)
-            ticket.cancel()
+            if ticket in self.waiters:
+                self.waiters.remove(ticket)
+            if not ticket.done():
+                ticket.cancel()
         for request_id, tracked in self.requests.items():
             if tracked is ticket:
                 del self.requests[request_id]
@@ -156,6 +192,7 @@ class BrowserAdmission:
                     # every completed watcher a genuine disconnect.
                     disconnect.result()
                     raise HTTPException(499, "Client disconnected while queued")
+                ticket.result()
             else:
                 await asyncio.shield(ticket)
             if disconnect is not None:
