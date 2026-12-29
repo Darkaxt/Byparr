@@ -16,6 +16,7 @@ import json
 import math
 import os
 import struct
+import subprocess
 import sys
 import threading
 import zlib
@@ -524,3 +525,44 @@ def test_bad_job_leaves_the_engine_usable(
     assert engine.scores("similarity", [good, good], [], threading.Event()) == [
         pytest.approx(1, abs=1e-3)
     ]
+
+
+# Runs in its own process: the peak of this one would include the encoding.
+LARGEST_JOB = """
+import sys, threading
+from pathlib import Path
+from recognition_worker.engines import create_engine
+
+picture = Path(sys.argv[1]).read_bytes()
+scores = create_engine("onnx").scores("similarity", [picture] * 17, [], threading.Event())
+assert len(scores) == 16
+status = Path("/proc/self/status").read_text()
+print(next(line.split()[1] for line in status.splitlines() if line.startswith("VmHWM")))
+"""
+
+
+@model
+@pytest.mark.skipif(sys.platform != "linux", reason="VmHWM exists on Linux only")
+def test_largest_job_stays_within_memory(pillow: ModuleType, tmp_path: Path) -> None:
+    """The costliest allowed job, 17 large lossless WebPs with alpha, fits."""
+    from PIL import ImageDraw  # noqa: PLC0415
+
+    image = pillow.new("RGBA", (4000, 3999), (*RED, 200))
+    pen = ImageDraw.Draw(image)
+    for start in range(0, 4000, 400):
+        pen.ellipse((start, start, start + 390, start + 390), fill=(*BLUE, 90))
+    path = tmp_path / "largest.webp"
+    path.write_bytes(encode(image, "WEBP", lossless=True, quality=10, method=1))
+    assert 17 * path.stat().st_size < 4 * 1024 * 1024
+
+    job = subprocess.run(  # noqa: S603 - this interpreter and the code above
+        [sys.executable, "-c", LARGEST_JOB, str(path)],
+        cwd=Path(__file__).parents[1],
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    peak = int(job.stdout) / 1024
+    print(f"peak {peak:.0f} MiB")
+    assert peak < 700
