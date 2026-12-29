@@ -47,26 +47,47 @@ async def run_until_disconnect[T](
                 await pending
 
 
+async def _finish_shielded(
+    task: asyncio.Future[Any],
+    limit: Callable[[], AbstractContextManager[None]],
+    cancelled: asyncio.CancelledError | None = None,
+) -> asyncio.CancelledError | None:
+    """Wait for a shielded startup/teardown task under limit(), recording cancellations."""
+    with limit():
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except Exception:  # noqa: S110 - caller inspects task result/exception
+                pass
+    return cancelled
+
+
 @asynccontextmanager
 async def uninterrupted_exit[T](
     manager: AbstractAsyncContextManager[T],
     limit: Callable[[], AbstractContextManager[None]] = contextlib.nullcontext,
 ):
-    """Finish a cancelled exit, under its limit, before passing the cancellation on."""
-    value = await manager.__aenter__()
+    """Finish a cancelled start or exit, under its limit, before passing cancellation on."""
+    startup = asyncio.ensure_future(manager.__aenter__())
+    try:
+        value = await asyncio.shield(startup)
+    except asyncio.CancelledError as error:
+        cancelled = await _finish_shielded(startup, limit, error)
+        if startup.cancelled() or startup.exception() is not None:
+            raise cancelled from None
+        teardown = asyncio.ensure_future(
+            manager.__aexit__(type(cancelled), cancelled, cancelled.__traceback__)
+        )
+        cancelled = await _finish_shielded(teardown, limit, cancelled)
+        teardown.result()
+        raise cancelled from None
     try:
         yield value
     finally:
         teardown = asyncio.ensure_future(manager.__aexit__(*sys.exc_info()))
-        cancelled = None
-        with limit():
-            while not teardown.done():
-                try:
-                    await asyncio.shield(teardown)
-                except asyncio.CancelledError as error:
-                    cancelled = error
-                except Exception:  # noqa: S110 - raised from the finished task below
-                    pass
+        cancelled = await _finish_shielded(teardown, limit)
         teardown.result()
         if cancelled is not None:
             raise cancelled

@@ -118,6 +118,12 @@ def test_idle_counts_recognition_when_present(monkeypatch: pytest.MonkeyPatch) -
     )
     assert swap.idle() is True
 
+    # Missing required sections must never be treated as idle.
+    for missing in ("browser", "http", "relay"):
+        incomplete = {k: v for k, v in base.items() if k != missing}
+        monkeypatch.setattr(swap, "ready", lambda data=incomplete: data)
+        assert swap.idle() is False
+
 
 @pytest.mark.parametrize("cause", ["unhealthy", "interrupted"])
 def test_failure_restores_the_old_version(server: Server, cause: str) -> None:

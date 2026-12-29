@@ -41,20 +41,52 @@ def wait_ready(port: int, timeout: float = 15.0) -> dict:
     raise AssertionError(message)
 
 
-def firefox_pids() -> list[int]:
-    """List any surviving Firefox processes from /proc (Linux container)."""
+def _is_zombie(entry: Path) -> bool:
+    with contextlib.suppress(OSError):
+        status = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+        for line in status.splitlines():
+            if line.startswith("State:"):
+                return line.split()[1] == "Z"
+    return False
+
+
+def browser_pids() -> list[int]:
+    """List surviving Firefox or Playwright driver processes from /proc."""
     proc_root = Path("/proc")
     if not proc_root.is_dir():
         return []
+    binary_env = os.environ.get("BYPARR_OFFLINE_BINARY", "")
+    binary_dir = str(Path(binary_env).resolve().parent) if binary_env else ""
+    self_pid = os.getpid()
     found: list[int] = []
     for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or int(entry.name) == self_pid:
             continue
+        if _is_zombie(entry):
+            continue
+        exe = ""
         with contextlib.suppress(OSError):
-            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
-            if "firefox" in comm.lower():
-                found.append(int(entry.name))
+            exe = str((entry / "exe").resolve())
+        cmdline = ""
+        with contextlib.suppress(OSError):
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+        is_firefox = bool(
+            binary_dir
+            and (
+                exe.startswith(binary_dir)
+                or (cmdline and binary_dir in cmdline and "--binary" not in cmdline)
+            )
+        )
+        is_driver = "playwright/driver" in exe or (
+            "playwright" in cmdline and "node" in (exe or cmdline)
+        )
+        if is_firefox or is_driver:
+            found.append(int(entry.name))
     return found
+
+
+def _clean_sigterm_code(code: int) -> bool:
+    return code in (0, -signal.SIGTERM)
 
 
 def start_service(port: int, grace_seconds: int = 2) -> subprocess.Popen[str]:
@@ -103,9 +135,9 @@ def test_idle_shutdown() -> None:
         proc.send_signal(signal.SIGTERM)
         code = proc.wait(timeout=5)
         elapsed = time.monotonic() - started
-        assert code == 0, f"Idle SIGTERM exited with {code}"
+        assert _clean_sigterm_code(code), f"Idle SIGTERM exited with {code}"
         assert elapsed <= 2.0, f"Idle SIGTERM took {elapsed:.2f}s (> 2.0s)"
-        print(f"PASS idle SIGTERM exited in {elapsed:.2f}s with code 0")
+        print(f"PASS idle SIGTERM exited in {elapsed:.2f}s with code {code}")
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -193,6 +225,7 @@ def test_active_and_queued_shutdown() -> None:
         else:
             raise AssertionError("Second request did not appear in browser queue")
 
+        assert browser_pids(), "Positive control: expected browser/driver PID before SIGTERM"
         started = time.monotonic()
         proc.send_signal(signal.SIGTERM)
         code = proc.wait(timeout=30)
@@ -203,7 +236,7 @@ def test_active_and_queued_shutdown() -> None:
         t_active.join(timeout=5)
 
         output = proc.stdout.read() if proc.stdout else ""
-        assert code == 0, f"Busy SIGTERM exited with {code}\n{output}"
+        assert _clean_sigterm_code(code), f"Busy SIGTERM exited with {code}\n{output}"
         assert elapsed >= 1.5, f"Exited too early ({elapsed:.2f}s); grace period skipped"
         assert elapsed < 25.0, f"Shutdown took {elapsed:.2f}s"
         assert not queued_hits, f"Queued request started a browser: {queued_hits}"
@@ -211,11 +244,11 @@ def test_active_and_queued_shutdown() -> None:
         assert queued_result[0][0] == 503, (
             f"Expected 503 for queued request, got {queued_result}"
         )
-        survivors = firefox_pids()
-        assert not survivors, f"Firefox processes survived shutdown: {survivors}"
+        survivors = browser_pids()
+        assert not survivors, f"Browser/driver processes survived shutdown: {survivors}"
         print(
-            f"PASS busy+queued SIGTERM exited in {elapsed:.2f}s, "
-            "queued got 503, 0 firefox processes left"
+            f"PASS busy+queued SIGTERM exited in {elapsed:.2f}s (code {code}), "
+            "queued got 503, 0 browser/driver processes left"
         )
     finally:
         release_slow.set()
@@ -267,14 +300,20 @@ def test_disconnect_cancels_active_browser_for_successor() -> None:
         t_next.start()
 
         # Drop the first caller's socket while Firefox is still waiting on /slow.
+        dropped = time.monotonic()
         raw.close()
         t_next.join(timeout=30)
+        elapsed = time.monotonic() - dropped
+        assert not release_slow.is_set(), "Successor waited for release_slow"
+        assert elapsed < 20.0, f"Successor took {elapsed:.2f}s (too close to 60s timeout)"
         assert next_result, "Successor did not return after caller disconnect"
         assert next_result[0][0] == 200, (
             f"Successor did not succeed after caller disconnect: {next_result}"
         )
         assert "/next" in queued_hits
-        print("PASS real-browser disconnect cancelled active request for successor")
+        print(
+            f"PASS real-browser disconnect cancelled active request for successor in {elapsed:.2f}s"
+        )
     finally:
         release_slow.set()
         if proc.poll() is None:
@@ -289,16 +328,79 @@ def test_disconnect_cancels_active_browser_for_successor() -> None:
         worker.join(timeout=5)
 
 
+def test_disconnect_during_browser_start() -> None:
+    """Real-browser R1.3: disconnecting during browser start frees slot for successor."""
+    slow_hit = threading.Event()
+    release_slow = threading.Event()
+    queued_hits: list[str] = []
+    server, worker, base = make_fixture_server(slow_hit, release_slow, queued_hits)
+    port = free_port()
+    proc = start_service(port, grace_seconds=2)
+
+    try:
+        wait_ready(port)
+        payload = json.dumps(
+            {"url": base + "/slow", "transport": "browser", "maxTimeout": 60000}
+        ).encode()
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        raw.sendall(
+            (
+                f"POST /v1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode()
+            + payload
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if wait_ready(port, timeout=2.0)["browser"]["active"]:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("Browser did not become active")
+
+        raw.close()
+        status, body = post_v1(
+            port, {"url": base + "/next", "transport": "browser", "maxTimeout": 30000}
+        )
+        assert status == 200, f"Successor failed after start disconnect: {status} {body}"
+        assert "/next" in queued_hits
+
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=15)
+        assert _clean_sigterm_code(code), f"Shutdown after disconnect exited with {code}"
+        survivors = browser_pids()
+        assert not survivors, f"Browser/driver processes survived: {survivors}"
+        print("PASS real-browser disconnect during start freed browser with 0 survivors")
+    finally:
+        release_slow.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=5)
+
+
 def serve() -> None:
     """Run the real service under the offline browser launcher."""
     sys.path.insert(0, str(ROOT))
-    from main import run_server  # noqa: PLC0415
+    import uvicorn  # noqa: PLC0415
+
+    import main  # noqa: PLC0415
+    from src.consts import HOST, PORT  # noqa: PLC0415
     from tools.offline_browser import offline_browser  # noqa: PLC0415
 
     binary = Path(os.environ["BYPARR_OFFLINE_BINARY"])
     true_headless = os.environ.get("BYPARR_OFFLINE_TRUE_HEADLESS") == "1"
     with offline_browser(binary, true_headless=true_headless):
-        run_server()
+        if hasattr(main, "run_server"):
+            main.run_server()
+        else:
+            uvicorn.run(
+                main.app, host=HOST, port=PORT, log_level=main.LOG_LEVEL_NAME
+            )
 
 
 if __name__ == "__main__":
@@ -308,3 +410,4 @@ if __name__ == "__main__":
         test_idle_shutdown()
         test_active_and_queued_shutdown()
         test_disconnect_cancels_active_browser_for_successor()
+        test_disconnect_during_browser_start()

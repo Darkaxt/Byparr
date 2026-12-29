@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from http import HTTPStatus
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
 from starlette.testclient import TestClient
 
-from main import GracefulServer, app, begin_shutdown, reset_shutdown, wait_for_cleanup
+from main import (
+    GracefulServer,
+    _hard_exit_timer,
+    app,
+    begin_shutdown,
+    lifespan,
+    reset_shutdown,
+    wait_for_cleanup,
+)
 from src.admission import BrowserAdmission, uninterrupted_exit
 from src.consts import (
     SHUTDOWN_CLEANUP_SECONDS,
@@ -179,3 +193,80 @@ async def test_lifespan_exit_does_not_poison_admissions() -> None:
         assert http_admission.active == 1
     assert http_admission.active == 0
     reset_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_server_shutdown_keeps_timer_armed_and_admissions_closed() -> None:
+    """When GracefulServer armed the hard-exit timer, lifespan does not disarm it."""
+    active_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stuck_owner() -> None:
+        async with browser_admission.transaction():
+            active_started.set()
+            await release.wait()
+
+    task = asyncio.create_task(stuck_owner())
+    await active_started.wait()
+    try:
+        with patch("main.SHUTDOWN_CLEANUP_SECONDS", 0.05):
+            async with lifespan(app):
+                begin_shutdown(arm_hard_exit=True)
+        assert _hard_exit_timer
+        assert _hard_exit_timer[0].is_alive()
+        assert browser_admission.closing is True
+    finally:
+        release.set()
+        await task
+        reset_shutdown()
+
+
+def test_hard_exit_timer_ends_blocked_subprocess() -> None:
+    """A subprocess blocked by a non-daemon thread exits non-zero at the hard limit."""
+    script = """
+import asyncio, socket, threading, time, uvicorn
+import main
+
+blocker = threading.Thread(target=time.sleep, args=(60,), daemon=False)
+blocker.start()
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+port = sock.getsockname()[1]
+sock.close()
+
+config = uvicorn.Config(
+    main.app,
+    host="127.0.0.1",
+    port=port,
+    log_level="warning",
+    timeout_graceful_shutdown=1,
+)
+server = main.GracefulServer(config)
+
+def trigger():
+    time.sleep(0.3)
+    server.should_exit = True
+
+threading.Thread(target=trigger, daemon=True).start()
+server.run()
+"""
+    env = os.environ.copy()
+    env.update(
+        {
+            "SHUTDOWN_GRACE_SECONDS": "1",
+            "SHUTDOWN_CLEANUP_SECONDS": "1",
+            "SHUTDOWN_HARD_SECONDS": "2",
+        }
+    )
+    started = time.monotonic()
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    elapsed = time.monotonic() - started
+    assert done.returncode == 1
+    assert elapsed < 10.0  # noqa: PLR2004

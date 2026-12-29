@@ -72,10 +72,11 @@ def reset_shutdown() -> None:
     clearances.reset()
 
 
-async def wait_for_cleanup(limit: float = SHUTDOWN_CLEANUP_SECONDS) -> None:
+async def wait_for_cleanup(limit: float | None = None) -> None:
     """Wait for active requests to finish closing browsers and HTTP sessions."""
+    budget = SHUTDOWN_CLEANUP_SECONDS if limit is None else limit
     try:
-        async with asyncio.timeout(limit):
+        async with asyncio.timeout(budget):
             for admission in _ADMISSIONS:
                 await admission.wait_idle()
     except TimeoutError:
@@ -89,9 +90,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        server_shutdown = bool(_hard_exit_timer)
         begin_shutdown()
         await wait_for_cleanup()
-        reset_shutdown()
+        if not server_shutdown:
+            reset_shutdown()
 
 
 class GracefulServer(uvicorn.Server):

@@ -56,10 +56,13 @@ def ready():
 def idle():
     """Check every queue, and open streams, which outlive their browser slot."""
     status = ready()
-    if not status or any(
+    required = ("browser", "http", "relay")
+    if not status or not all(part in status for part in required):
+        return False
+    parts = (*required, "recognition") if "recognition" in status else required
+    if any(
         status[part].get(count)
-        for part in ("browser", "http", "relay", "recognition")
-        if part in status
+        for part in parts
         for count in ("active", "queued", "solving")
     ):
         return False

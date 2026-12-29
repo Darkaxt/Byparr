@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from http import HTTPStatus
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -124,42 +123,36 @@ async def test_disconnect_during_page_work_cancels_and_waits_for_teardown() -> N
 
 @pytest.mark.asyncio
 async def test_disconnect_during_browser_start_cancels_before_successor() -> None:
-    """Leaving during browser launch cancels it and finishes teardown before next."""
+    """Leaving during real get_browser launch cancels it and finishes teardown before next."""
     admission = BrowserAdmission(limit=4)
     events: list[str] = []
     launch_started = asyncio.Event()
     disconnect_first = asyncio.Event()
     call_count = 0
 
-    @asynccontextmanager
-    async def fake_browser() -> AsyncIterator[BrowserDepClass]:
-        nonlocal call_count
-        call_count += 1
-        index = call_count
-        events.append(f"start_{index}")
-        if index == 1:
-            launch_started.set()
-            try:
-                await asyncio.sleep(60)
-            finally:
-                events.append("teardown_start_1")
-                await asyncio.sleep(0.05)
-                events.append("teardown_end_1")
-        yield BrowserDepClass(MagicMock(), MagicMock())
-        events.append(f"exit_{index}")
+    class FakeBrowser:
+        def __init__(self, **_kwargs: object) -> None:
+            nonlocal call_count
+            call_count += 1
+            self.index = call_count
 
-    async def browser_factory(
-        req: SimpleNamespace,
-    ) -> Callable[[], AbstractAsyncContextManager[BrowserDepClass]]:
-        @asynccontextmanager
-        async def _lease() -> AsyncIterator[BrowserDepClass]:
-            async with (
-                admission.transaction(req),  # type: ignore[arg-type]
-                uninterrupted_exit(fake_browser()) as dep,
-            ):
-                yield dep
+        async def __aenter__(self) -> MagicMock:
+            events.append(f"start_{self.index}")
+            if self.index == 1:
+                launch_started.set()
+                await asyncio.sleep(0.08)
+            events.append(f"entered_{self.index}")
+            browser = MagicMock()
+            context = MagicMock()
+            context.new_page = AsyncMock(return_value=MagicMock())
+            context.close = AsyncMock()
+            browser.new_context = AsyncMock(return_value=context)
+            return browser
 
-        return _lease
+        async def __aexit__(self, *_exc: object) -> None:
+            events.append(f"teardown_start_{self.index}")
+            await asyncio.sleep(0.05)
+            events.append(f"teardown_end_{self.index}")
 
     req1 = _fake_request(disconnect_first)
     req2 = _fake_request(asyncio.Event())
@@ -167,9 +160,13 @@ async def test_disconnect_during_browser_start_cancels_before_successor() -> Non
     async def ok_read(*_args: object, **_kwargs: object) -> SimpleNamespace:
         return _ok_response()
 
-    with patch("src.endpoints.read_item", side_effect=ok_read):
-        f1 = await browser_factory(req1)
-        f2 = await browser_factory(req2)
+    with (
+        patch("src.utils.browser_admission", admission),
+        patch("src.utils.InvisiblePlaywright", FakeBrowser),
+        patch("src.endpoints.read_item", side_effect=ok_read),
+    ):
+        f1 = await get_browser_factory(http_request=req1)  # type: ignore[arg-type]
+        f2 = await get_browser_factory(http_request=req2)  # type: ignore[arg-type]
         t1 = asyncio.create_task(
             dispatch_item(
                 LinkRequest(url="https://example.com/first", transport="browser"),
@@ -196,6 +193,70 @@ async def test_disconnect_during_browser_start_cancels_before_successor() -> Non
 
         assert (await asyncio.wait_for(t2, timeout=2.0)).solution.cookies == []
         assert events.index("teardown_end_1") < events.index("start_2")
+
+
+@pytest.mark.asyncio
+async def test_uninterrupted_exit_shields_cancelled_and_double_cancelled_start() -> None:
+    """Cancelling __aenter__ once or twice still finishes start and runs __aexit__."""
+    events: list[str] = []
+    entered = asyncio.Event()
+
+    class SlowStart:
+        async def __aenter__(self) -> str:
+            events.append("enter_start")
+            entered.set()
+            await asyncio.sleep(0.06)
+            events.append("enter_done")
+            return "res"
+
+        async def __aexit__(self, *_exc: object) -> None:
+            events.append("exit_start")
+            await asyncio.sleep(0.04)
+            events.append("exit_done")
+
+    async def run() -> None:
+        async with uninterrupted_exit(SlowStart()):
+            events.append("body")
+
+    task = asyncio.create_task(run())
+    await entered.wait()
+    task.cancel()
+    await asyncio.sleep(0.02)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert events == ["enter_start", "enter_done", "exit_start", "exit_done"]
+
+
+@pytest.mark.asyncio
+async def test_uninterrupted_exit_start_failure_after_cancel() -> None:
+    """A start that fails after being cancelled does not call __aexit__."""
+    events: list[str] = []
+    entered = asyncio.Event()
+
+    class FailingStart:
+        async def __aenter__(self) -> str:
+            events.append("enter_start")
+            entered.set()
+            await asyncio.sleep(0.05)
+            events.append("enter_fail")
+            raise RuntimeError("boom")
+
+        async def __aexit__(self, *_exc: object) -> None:
+            events.append("exit")
+
+    async def run() -> None:
+        async with uninterrupted_exit(FailingStart()):
+            events.append("body")
+
+    task = asyncio.create_task(run())
+    await entered.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2.0)
+    assert events == ["enter_start", "enter_fail"]
 
 
 @pytest.mark.asyncio
@@ -262,4 +323,3 @@ async def test_disconnect_while_queued_does_not_block_successor() -> None:
         assert (await asyncio.wait_for(t_active, timeout=2.0)).solution.cookies == []
         assert (await asyncio.wait_for(t_next, timeout=2.0)).solution.cookies == []
         assert ran == ["https://example.com/active", "https://example.com/next"]
-        assert HTTPStatus.OK == 200  # noqa: PLR2004
