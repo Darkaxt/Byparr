@@ -97,7 +97,7 @@ async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
         raise BackendUnavailable from error
     try:
         data = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
         raise BackendInvalid from error
     if not isinstance(data, dict):
         raise BackendInvalid

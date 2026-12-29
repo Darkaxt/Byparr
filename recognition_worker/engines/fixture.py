@@ -22,6 +22,8 @@ FIXTURE_CLASSIFY_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-classify"
 FIXTURE_SIMILARITY_QUERY_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-sim-query"
 FIXTURE_SIMILARITY_MATCH_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-sim-match"
 FIXTURE_SIMILARITY_MISS_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-sim-miss"
+FIXTURE_LOW_SCORE_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-low-score"
+FIXTURE_SMALL_MARGIN_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-small-margin"
 
 
 def _sha256(data: bytes) -> str:
@@ -41,6 +43,8 @@ _BEHAVIOR_TABLE: Final[dict[str, str]] = {
 _SCORE_TABLE: Final[dict[str, list[float]]] = {
     _sha256(FIXTURE_CLASSIFY_BYTES): [0.91, 0.09],
     _sha256(FIXTURE_SIMILARITY_QUERY_BYTES): [0.88, 0.12],
+    _sha256(FIXTURE_LOW_SCORE_BYTES): [0.30, 0.10],
+    _sha256(FIXTURE_SMALL_MARGIN_BYTES): [0.75, 0.70],
 }
 
 _SLEEP_SECONDS: Final[float] = 5.0
