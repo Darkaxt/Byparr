@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILE_PATH = ROOT / "Dockerfile.recognition"
 COMPOSE_BASE_PATH = ROOT / "compose.yaml"
 COMPOSE_OVERLAY_PATH = ROOT / "compose.recognition.yaml"
+RECOGNITION_SH_PATH = ROOT / "tools" / "release" / "recognition.sh"
 EXPECTED_CPUS = 2.0
 EXPECTED_CPU_SHARES = 256
 EXPECTED_PIDS_LIMIT = 64
@@ -119,14 +120,48 @@ def test_compose_overlay_isolation_and_minimal_diff() -> None:
     assert {"uid=1000", "gid=1000", "mode=0700", "size=1m"}.issubset(opt_parts)
 
 
+def test_recognition_sh_matches_compose_overlay_limits() -> None:
+    """recognition.sh applies the exact same isolation and resource limits as the overlay."""
+    if not RECOGNITION_SH_PATH.is_file() or not COMPOSE_OVERLAY_PATH.is_file():
+        pytest.skip("recognition.sh or compose.recognition.yaml not mounted in container")
+    yaml = pytest.importorskip("yaml")
+
+    overlay = yaml.safe_load(COMPOSE_OVERLAY_PATH.read_text(encoding="utf-8"))
+    worker = overlay["services"]["byparr-recognition"]
+    script = RECOGNITION_SH_PATH.read_text(encoding="utf-8")
+
+    expected_flags = [
+        f"--network {worker['network_mode']}",
+        "--read-only",
+        f"--cap-drop {worker['cap_drop'][0]}",
+        f"--security-opt {worker['security_opt'][0]}",
+        f"--user {worker['user']}",
+        f"--cpus {float(worker['cpus'])}",
+        f"--cpu-shares {worker['cpu_shares']}",
+        f"--memory {worker['mem_limit']}",
+        f"--memory-swap {worker['memswap_limit']}",
+        f"--pids-limit {worker['pids_limit']}",
+        f"--stop-timeout {worker['stop_grace_period'].rstrip('s')}",
+        f"--tmpfs {worker['tmpfs'][0]}",
+    ]
+    for flag in expected_flags:
+        assert flag in script, f"Missing {flag!r} in recognition.sh"
+    assert "PYTEST_ADDOPTS=--noconftest" in script
+    assert "WORKER_ENGINE=" in script
+    assert "WORKER_THREADS=" in script
+    assert "RECOGNITION_NAME:-byparr-recognition-cand" in script
+
+
 @pytest.mark.skipif(
     not _in_worker_container(),
     reason="Runs only inside the Linux recognition worker container",
 )
 def test_container_isolation_from_inside() -> None:
     """Inside the worker container: lo-only network, ro rootfs, no caps, uid 1000."""
-    # Network interfaces: only lo.
-    net_ifaces = sorted(p.name for p in Path("/sys/class/net").iterdir())
+    # Network interfaces: only lo (ignore plain files like bonding_masters).
+    net_ifaces = sorted(
+        p.name for p in Path("/sys/class/net").iterdir() if p.is_dir()
+    )
     assert net_ifaces == ["lo"]
 
     # Root filesystem is not writable.

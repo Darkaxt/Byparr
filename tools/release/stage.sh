@@ -41,7 +41,14 @@ fi
 tar xf "$work/libs.tar" -C "$work/build/libs"
 printf '%s\n' "$sha" > "$work/build/REVISION"
 if [ -n "$out_dir" ]; then
-  rm -rf "$out_dir"
+  if [ -e "$out_dir" ] && [ ! -d "$out_dir" ]; then
+    echo "stage.sh: output path exists and is not a directory: $out_dir" >&2
+    exit 2
+  fi
+  if [ -d "$out_dir" ] && [ -n "$(ls -A "$out_dir")" ]; then
+    echo "stage.sh: output directory is not empty: $out_dir" >&2
+    exit 2
+  fi
   mkdir -p "$out_dir"
   tar cf "$work/build.tar" -C "$work/build" .
   tar xf "$work/build.tar" -C "$out_dir"

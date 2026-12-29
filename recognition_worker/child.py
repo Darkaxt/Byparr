@@ -14,9 +14,9 @@ import threading
 from pathlib import Path
 from typing import Any, BinaryIO
 
-import recognition_worker.engines as _engines
 from recognition_worker.engines import (
     BadImageError,
+    ModelError,
     UnsupportedTaskError,
     create_engine,
 )
@@ -154,13 +154,12 @@ def _isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
 
 def _init_engine(engine_name: str) -> tuple[Any | None, int]:
     """Create the configured engine or return an exit code on failure."""
-    model_error_cls = getattr(_engines, "ModelError", None)
     try:
         return create_engine(engine_name), 0
+    except ModelError as exc:
+        logger.error("child_model_error type=%s", type(exc).__name__)  # noqa: TRY400
+        return None, MODEL_ERROR_EXIT_CODE
     except Exception as exc:
-        if model_error_cls is not None and isinstance(exc, model_error_cls):
-            logger.error("child_model_error type=%s", type(exc).__name__)  # noqa: TRY400
-            return None, MODEL_ERROR_EXIT_CODE
         logger.error("child_engine_init_failed type=%s", type(exc).__name__)  # noqa: TRY400
         return None, 1
 

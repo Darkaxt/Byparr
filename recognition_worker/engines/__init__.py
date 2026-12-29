@@ -14,6 +14,10 @@ class UnsupportedTaskError(Exception):
     """Raised by an engine when the requested task or format is unsupported."""
 
 
+class ModelError(Exception):
+    """Raised by an engine when model files are missing, corrupted, or unloadable."""
+
+
 class Engine(Protocol):
     """Protocol implemented by recognition worker engines."""
 

@@ -1297,9 +1297,21 @@ async def test_child_exit_1_restarts_with_growing_backoff() -> None:
         await server.stop()
 
 
+def _has_bounded_cgroup_memory(max_bytes: int = 2 * 1024 * 1024 * 1024) -> bool:
+    """Return True only on Linux when cgroup memory.max is a finite limit <= max_bytes."""
+    if sys.platform != "linux":
+        return False
+    try:
+        raw = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
+        limit = int(raw)
+    except (OSError, ValueError):
+        return False
+    return 0 < limit <= max_bytes
+
+
 @pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="OOM killer test runs inside the 1 GiB Linux container",
+    not _has_bounded_cgroup_memory(),
+    reason="OOM killer test requires Linux cgroup memory.max <= 2 GiB",
 )
 @pytest.mark.asyncio
 async def test_linux_oom_kills_child_supervisor_survives() -> None:
