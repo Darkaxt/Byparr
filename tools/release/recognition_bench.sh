@@ -28,8 +28,8 @@ fi
 
 run_id="$$"
 prefix="byparr-bench-${run_id}"
-sock_vol="byparr-recognition-sock"
-worker_name=""
+worker_name="${prefix}-worker"
+sock_vol="${worker_name}-sock"
 driver_name="${prefix}-driver"
 off_name="${prefix}-off"
 busy_name="${prefix}-busy"
@@ -37,53 +37,71 @@ unavail_name="${prefix}-unavail"
 tmp_dir=""
 
 cleanup() {
-  for c in "$off_name" "$busy_name" "$unavail_name" "$driver_name"; do
+  for c in "$off_name" "$busy_name" "$unavail_name" "$driver_name" "$worker_name"; do
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
-  if [ -n "$worker_name" ]; then
-    docker rm -f "$worker_name" >/dev/null 2>&1 || true
-    docker volume rm -f "$sock_vol" >/dev/null 2>&1 || true
-  fi
+  docker volume rm -f "$sock_vol" >/dev/null 2>&1 || true
   if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
     rm -rf "$tmp_dir" >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/${prefix}.XXXXXX")
 
+dump_logs() {
+  cid=$1
+  echo "--- last 20 log lines of $cid ---" >&2
+  docker logs --tail 20 "$cid" 2>&1 >&2 || true
+  echo "--- end logs of $cid ---" >&2
+}
+
 read_cpu_usec() {
   cid=$1
-  docker exec "$cid" awk '/^usage_usec /{print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null || echo ""
+  timeout 15 docker exec "$cid" awk '/^usage_usec /{print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null || echo ""
 }
 
 read_mem_peak_mib() {
   cid=$1
-  bytes=$(docker exec "$cid" cat /sys/fs/cgroup/memory.peak 2>/dev/null || true)
+  bytes=$(timeout 15 docker exec "$cid" cat /sys/fs/cgroup/memory.peak 2>/dev/null || true)
   if [ -n "$bytes" ]; then
     awk -v b="$bytes" 'BEGIN { printf "%.1f cgroup:memory.peak\n", b / 1048576.0 }'
     return 0
   fi
-  sample=$(docker stats --no-stream --format '{{.MemUsage}}' "$cid" 2>/dev/null | awk '{print $1}')
+  sample=$(timeout 15 docker stats --no-stream --format '{{.MemUsage}}' "$cid" 2>/dev/null | awk '{print $1}')
   echo "${sample:-0} docker-stats:sampled"
 }
 
-read_restarts() {
+check_container_healthy() {
   cid=$1
-  docker inspect -f '{{.RestartCount}}' "$cid" 2>/dev/null || echo 1
+  is_worker=${2:-0}
+  state=$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$cid" 2>/dev/null || echo "missing")
+  if [ "$state" != "true false" ]; then
+    echo "FAILED: container $cid unhealthy (Running OOMKilled: $state)" >&2
+    dump_logs "$cid"
+    return 1
+  fi
+  if [ "$is_worker" = 1 ]; then
+    if docker logs "$cid" 2>&1 | grep -Eq 'child_restart_backoff|child_start_failed|worker_model_error'; then
+      echo "FAILED: worker $cid logged child restart or model error" >&2
+      dump_logs "$cid"
+      return 1
+    fi
+  fi
+  return 0
 }
 
 start_worker() {
   threads=$1
-  worker_name=$(WORKER_ENGINE="$engine" WORKER_THREADS="$threads" RECOGNITION_MODELS="$models_dir" \
-    sh tools/release/recognition.sh "$worker_image" serve)
+  RECOGNITION_NAME="$worker_name" WORKER_ENGINE="$engine" WORKER_THREADS="$threads" \
+    RECOGNITION_MODELS="$models_dir" \
+    sh tools/release/recognition.sh "$worker_image" serve >/dev/null
 }
 
 stop_worker() {
-  if [ -n "$worker_name" ]; then
-    docker rm -f "$worker_name" >/dev/null 2>&1 || true
-    worker_name=""
-  fi
+  docker rm -f "$worker_name" >/dev/null 2>&1 || true
   docker volume rm -f "$sock_vol" >/dev/null 2>&1 || true
 }
 
@@ -117,21 +135,29 @@ run_worker_part() {
   rows_file="$tmp_dir/worker-${threads}.json"
   start_worker "$threads"
 
-  start_ms=$(docker run --rm --network none \
+  wait_rc=0
+  start_ms=$(timeout 120 docker run --rm --network none \
     --cpus 1 --memory 1g --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --env HOME=/tmp --env PYTHONPATH=/app \
     --mount "type=volume,src=$sock_vol,dst=/run/byparr-recognition" \
     --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
     --workdir /app --entrypoint /app/.venv/bin/python \
     "$core_image" tools/release/recognition_bench.py \
-    --part wait-ready --timeout 90)
+    --part wait-ready --timeout 90) || wait_rc=$?
+  if [ "$wait_rc" != 0 ]; then
+    echo "FAILED: worker wait-ready exited $wait_rc (threads=$threads)" >&2
+    dump_logs "$worker_name"
+    stop_worker
+    return 1
+  fi
 
   printf '[' > "$rows_file"
   first=1
   for case_name in classify-4-small classify-32-small classify-32-large \
                    similarity-1-small similarity-16-small similarity-16-large; do
     cpu_before=$(read_cpu_usec "$worker_name")
-    case_json=$(docker run --rm --network none \
+    case_rc=0
+    case_json=$(timeout 180 docker run --rm --network none \
       --cpus 1 --memory 1g --read-only --cap-drop ALL --security-opt no-new-privileges:true \
       --env HOME=/tmp --env PYTHONPATH=/app \
       --mount "type=volume,src=$sock_vol,dst=/run/byparr-recognition" \
@@ -139,14 +165,23 @@ run_worker_part() {
       --workdir /app --entrypoint /app/.venv/bin/python \
       "$core_image" tools/release/recognition_bench.py \
       --part worker --case "$case_name" --threads "$threads" \
-      --rounds "$rounds" --warmup "$warmup" --json) || true
+      --rounds "$rounds" --warmup "$warmup" --json) || case_rc=$?
+    if [ "$case_rc" = 124 ]; then
+      echo "FAILED: worker case $case_name timed out after 180s" >&2
+      dump_logs "$worker_name"
+      stop_worker
+      return 1
+    fi
+    if [ "$case_rc" != 0 ]; then
+      echo "WARNING: worker case $case_name exited $case_rc" >&2
+      dump_logs "$worker_name"
+    fi
     cpu_after=$(read_cpu_usec "$worker_name")
     cpu_per_job="null"
     if [ -n "$cpu_before" ] && [ -n "$cpu_after" ]; then
       cpu_per_job=$(awk -v a="$cpu_after" -v b="$cpu_before" -v n="$total_jobs" \
         'BEGIN { printf "%.6f", (a - b) / 1000000.0 / n }')
     fi
-    # Patch cpu_sec_per_job into the single-element JSON list
     row_obj=$(echo "$case_json" | sed 's/^\[//; s/\]$//' | sed "s/\"cpu_sec_per_job\": null/\"cpu_sec_per_job\": $cpu_per_job/")
     if [ "$first" = 0 ]; then printf ',' >> "$rows_file"; fi
     first=0
@@ -157,14 +192,15 @@ run_worker_part() {
   mem_info=$(read_mem_peak_mib "$worker_name")
   mem_mib=$(echo "$mem_info" | awk '{print $1}')
   mem_src=$(echo "$mem_info" | awk '{print $2}')
-  restarts=$(read_restarts "$worker_name")
 
-  # Patch peak_mem_mib and mem_source into rows for display
+  unhealthy=0
+  check_container_healthy "$worker_name" 1 || unhealthy=1
+
   sed "s/\"peak_mem_mib\": null/\"peak_mem_mib\": $mem_mib/g; s/\"mem_source\": \"unavailable\"/\"mem_source\": \"$mem_src\"/g" \
     "$rows_file" > "$rows_file.final"
 
   rc=0
-  docker run --rm --network none \
+  timeout 60 docker run --rm --network none \
     --cpus 1 --memory 512m --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --env HOME=/tmp --env PYTHONPATH=/app \
     --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
@@ -173,7 +209,7 @@ run_worker_part() {
     "$core_image" tools/release/recognition_bench.py \
     --part format-worker --input-file /tmp/rows.json \
     --start-time-ms "$start_ms" --peak-mem-mib "$mem_mib" \
-    --mem-source "$mem_src" --restarts "$restarts" || rc=$?
+    --mem-source "$mem_src" --restarts "$unhealthy" || rc=$?
 
   stop_worker
   return "$rc"
@@ -182,7 +218,7 @@ run_worker_part() {
 run_service_part() {
   suite=$1
   rounds=$2
-  firefox_bin=$(docker run --rm --network none --entrypoint sh "$core_image" \
+  firefox_bin=$(timeout 30 docker run --rm --network none --entrypoint sh "$core_image" \
     -c 'ls /cache/invisible-playwright/firefox-*/firefox')
 
   start_worker 2
@@ -194,8 +230,14 @@ run_service_part() {
     --mount "type=bind,src=$PWD/tools,dst=/app/tools,readonly" \
     --workdir /app --entrypoint /bin/sleep "$core_image" 3600 >/dev/null
 
-  docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
-    --part wait-ready --timeout 90 >/dev/null
+  wait_rc=0
+  timeout 120 docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
+    --part wait-ready --timeout 90 >/dev/null || wait_rc=$?
+  if [ "$wait_rc" != 0 ]; then
+    echo "FAILED: worker wait-ready in service part exited $wait_rc" >&2
+    dump_logs "$worker_name"
+    return 1
+  fi
 
   start_core_service "$off_name" 18191
   start_core_service "$busy_name" 18192 \
@@ -206,8 +248,8 @@ run_service_part() {
     --env RECOGNITION_BACKEND=worker \
     --env RECOGNITION_ADDRESS=unix:/run/byparr-recognition/missing.sock
 
-  # Wait up to 30s for all three core services to answer /ready
-  docker exec "$driver_name" /app/.venv/bin/python -c '
+  ready_rc=0
+  timeout 45 docker exec "$driver_name" /app/.venv/bin/python -c '
 import asyncio, sys, time
 import httpx
 async def wait_all():
@@ -226,22 +268,35 @@ async def wait_all():
             else:
                 sys.exit(f"Timed out waiting for {u}")
 asyncio.run(wait_all())
-'
+' || ready_rc=$?
+  if [ "$ready_rc" != 0 ]; then
+    echo "FAILED: core services did not become ready (exit $ready_rc)" >&2
+    for cname in "$off_name" "$busy_name" "$unavail_name" "$worker_name"; do
+      dump_logs "$cname"
+    done
+    return 1
+  fi
 
   rc=0
-  docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
+  timeout 600 docker exec "$driver_name" /app/.venv/bin/python tools/release/recognition_bench.py \
     --part service --suite "$suite" --rounds "$rounds" --warmup 1 \
     --fixture-port 18190 \
     --url-off http://127.0.0.1:18191 \
     --url-busy http://127.0.0.1:18192 \
     --url-unavailable http://127.0.0.1:18193 || rc=$?
+  if [ "$rc" = 124 ]; then
+    echo "FAILED: service benchmark ($suite) timed out after 600s" >&2
+    rc=1
+  fi
+  if [ "$rc" = 1 ]; then
+    for cname in "$worker_name" "$off_name" "$busy_name" "$unavail_name"; do
+      dump_logs "$cname"
+    done
+  fi
 
-  for cname in "$worker_name" "$off_name" "$busy_name" "$unavail_name"; do
-    r=$(read_restarts "$cname")
-    if [ "$r" != "0" ]; then
-      echo "FAILED: container $cname RestartCount=$r" >&2
-      rc=1
-    fi
+  check_container_healthy "$worker_name" 1 || rc=1
+  for cname in "$off_name" "$busy_name" "$unavail_name"; do
+    check_container_healthy "$cname" 0 || rc=1
   done
 
   for c in "$off_name" "$busy_name" "$unavail_name" "$driver_name"; do
