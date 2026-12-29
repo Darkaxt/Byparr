@@ -14,6 +14,7 @@ from recognition_worker.engines import BadImageError, UnsupportedTaskError
 FIXTURE_SLEEP_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-sleep"
 FIXTURE_IGNORE_CANCEL_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-ignore-cancel"
 FIXTURE_CRASH_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-crash"
+FIXTURE_OOM_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-oom"
 FIXTURE_BAD_IMAGE_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-bad-image"
 FIXTURE_UNSUPPORTED_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-unsupported"
 FIXTURE_MALFORMED_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-malformed"
@@ -34,6 +35,7 @@ _BEHAVIOR_TABLE: Final[dict[str, str]] = {
     _sha256(FIXTURE_SLEEP_BYTES): "sleep",
     _sha256(FIXTURE_IGNORE_CANCEL_BYTES): "ignore_cancel",
     _sha256(FIXTURE_CRASH_BYTES): "crash",
+    _sha256(FIXTURE_OOM_BYTES): "oom",
     _sha256(FIXTURE_BAD_IMAGE_BYTES): "bad_image",
     _sha256(FIXTURE_UNSUPPORTED_BYTES): "unsupported",
     _sha256(FIXTURE_MALFORMED_BYTES): "malformed",
@@ -72,6 +74,12 @@ def _noisy_stdout_scores() -> list[float]:
     return [0.75, 0.25]
 
 
+def _allocate_until_oom() -> None:
+    chunks: list[bytes] = []
+    while True:
+        chunks.append(b"\x01" * (16 * 1024 * 1024))
+
+
 def _apply_behavior(behavior: str | None, cancelled: threading.Event) -> list[float] | None:
     if behavior == "sleep":
         return _sleep_until_cancelled(cancelled)
@@ -80,6 +88,9 @@ def _apply_behavior(behavior: str | None, cancelled: threading.Event) -> list[fl
         return []
     if behavior == "crash":
         os._exit(137)
+    if behavior == "oom":
+        _allocate_until_oom()
+        return []
     if behavior == "bad_image":
         raise BadImageError("fixture_bad_image")
     if behavior == "unsupported":

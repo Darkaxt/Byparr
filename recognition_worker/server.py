@@ -37,7 +37,8 @@ HEADER_STRUCT = struct.Struct(">I")
 CANCEL_GRACE_SECONDS = 2.0
 INITIAL_BACKOFF_SECONDS = 0.5
 MAX_BACKOFF_SECONDS = 30.0
-CHILD_START_TIMEOUT_SECONDS = 15.0
+CHILD_START_TIMEOUT_SECONDS = 60.0
+MODEL_ERROR_EXIT_CODE = 3
 _MAX_PORT = 65535
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _VALID_CHILD_STATUSES = frozenset(
@@ -221,6 +222,7 @@ class WorkerServer:
         self._backoff = initial_backoff
 
         self._active_connections = 0
+        self._exit_code = 0
         self._shutdown_event = asyncio.Event()
         self._stop_task: asyncio.Task[None] | None = None
         self._supervisor_task: asyncio.Task[None] | None = None
@@ -228,6 +230,11 @@ class WorkerServer:
         self._restart_event = asyncio.Event()
         self._use_backoff_on_restart = False
         self._client_tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def exit_code(self) -> int:
+        """Return the process exit code (3 on fatal model error, 0 otherwise)."""
+        return self._exit_code
 
     @property
     def child_pid(self) -> int | None:
@@ -359,10 +366,22 @@ class WorkerServer:
             )
             pid, info = _parse_ready_message(msg)
         except Exception as exc:
+            if proc is not None:
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except TimeoutError:
+                        proc.kill()
+                        await proc.wait()
+                if proc.returncode == MODEL_ERROR_EXIT_CODE:
+                    logger.error(  # noqa: TRY400
+                        "worker_model_error exit_code=%d",
+                        MODEL_ERROR_EXIT_CODE,
+                    )
+                    self._exit_code = MODEL_ERROR_EXIT_CODE
+                    self._shutdown_event.set()
+                    return False
             logger.error("child_start_failed type=%s", type(exc).__name__)  # noqa: TRY400
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
             return False
         except BaseException:
             if proc is not None and proc.returncode is None:
@@ -639,8 +658,8 @@ class WorkerServer:
             logger.info("job_cancel_completed")
 
 
-async def run_server(address: str, engine_name: str) -> None:
-    """Run the recognition worker server until SIGTERM or SIGINT."""
+async def run_server(address: str, engine_name: str) -> int:
+    """Run the recognition worker server until SIGTERM, SIGINT, or fatal model error."""
     server = WorkerServer(address=address, engine_name=engine_name)
     await server.start()
 
@@ -660,3 +679,4 @@ async def run_server(address: str, engine_name: str) -> None:
         await server.serve_forever()
     finally:
         await server.stop()
+    return server.exit_code

@@ -1,0 +1,46 @@
+services:
+  byparr:
+    environment:
+      RECOGNITION_BACKEND: worker
+      RECOGNITION_ADDRESS: unix:/run/byparr-recognition/worker.sock
+    volumes:
+      - recognition-socket:/run/byparr-recognition:ro
+    depends_on:
+      byparr-recognition:
+        condition: service_started
+
+  byparr-recognition:
+    image: ${RECOGNITION_IMAGE:?RECOGNITION_IMAGE must be set}
+    restart: unless-stopped
+    stop_grace_period: 10s
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "1000:1000"
+    cpus: 2.0
+    cpu_shares: 256
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    environment:
+      WORKER_ADDRESS: unix:/run/byparr-recognition/worker.sock
+      WORKER_ENGINE: ${WORKER_ENGINE:-onnx}
+      WORKER_MODEL_DIR: /models
+      WORKER_THREADS: ${WORKER_THREADS:-2}
+    volumes:
+      - recognition-socket:/run/byparr-recognition
+      - ${RECOGNITION_MODELS:?RECOGNITION_MODELS must be set}:/models:ro
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
+
+volumes:
+  recognition-socket:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=1000,gid=1000,mode=0700,size=1m

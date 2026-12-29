@@ -1247,3 +1247,110 @@ async def test_linux_sigkill_kills_child(tmp_path: Path) -> None:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.asyncio
+async def test_child_exit_3_stops_worker_within_5s(tmp_path: Path) -> None:
+    """Child exit code 3 (ModelError) ends the worker with code 3 within 5 s."""
+    addr = (
+        f"unix:{tmp_path / 'exit3.sock'}"
+        if sys.platform == "linux"
+        else "tcp:127.0.0.1:0"
+    )
+    server = WorkerServer(
+        addr,
+        "fixture",
+        child_command=[sys.executable, "-c", "import sys; sys.exit(3)"],
+    )
+    t0 = time.monotonic()
+    await server.start()
+    try:
+        await asyncio.wait_for(server.serve_forever(), timeout=MAX_SIGTERM_SECONDS)
+    finally:
+        await server.stop()
+    expected_exit_code = 3
+    assert time.monotonic() - t0 < MAX_SIGTERM_SECONDS
+    assert server.exit_code == expected_exit_code
+    if sys.platform == "linux":
+        assert not (tmp_path / "exit3.sock").exists()
+
+
+@pytest.mark.asyncio
+async def test_child_exit_1_restarts_with_growing_backoff() -> None:
+    """Child exit code 1 keeps restarting with a growing backoff instead of exiting."""
+    initial_backoff = 0.05
+    server = WorkerServer(
+        "tcp:127.0.0.1:0",
+        "fixture",
+        initial_backoff=initial_backoff,
+        max_backoff=0.4,
+        child_command=[sys.executable, "-c", "import sys; sys.exit(1)"],
+    )
+    await server.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and server._backoff <= initial_backoff:  # noqa: ASYNC110, SLF001
+            await asyncio.sleep(0.05)
+        assert server.exit_code == 0
+        assert server._backoff > initial_backoff  # noqa: SLF001
+    finally:
+        await server.stop()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="OOM killer test runs inside the 1 GiB Linux container",
+)
+@pytest.mark.asyncio
+async def test_linux_oom_kills_child_supervisor_survives() -> None:
+    """Unbounded allocation kills only the child; supervisor answers probes and recovers."""
+    from recognition_worker.engines.fixture import FIXTURE_OOM_BYTES  # noqa: PLC0415
+
+    server = WorkerServer("tcp:127.0.0.1:0", "fixture", initial_backoff=0.1)
+    await server.start()
+    try:
+        addr = server.bound_address
+        await _wait_until_ready(addr, max_seconds=10.0)
+        old_pid = server.child_pid
+        assert old_pid is not None
+
+        oom_resp = await _send_and_read(
+            addr,
+            {
+                "v": 1,
+                "op": "recognize",
+                "task": "classify",
+                "labels": ["a", "b"],
+                "images": [len(FIXTURE_OOM_BYTES)],
+                "deadlineMs": 30000,
+            },
+            [FIXTURE_OOM_BYTES],
+            max_seconds=30.0,
+        )
+        assert oom_resp["status"] == "failed"
+        assert not _pid_exists(old_pid)
+
+        probe = await _send_and_read(addr, {"v": 1, "op": "probe"}, max_seconds=2.0)
+        assert probe["status"] in {"starting", "ok"}
+
+        await _wait_until_ready(addr, max_seconds=10.0)
+        assert server.child_pid is not None
+        assert server.child_pid != old_pid
+
+        ok_resp = await _send_and_read(
+            addr,
+            {
+                "v": 1,
+                "op": "recognize",
+                "task": "classify",
+                "labels": ["cat", "dog"],
+                "images": [len(FIXTURE_CLASSIFY_BYTES)],
+                "deadlineMs": 5000,
+            },
+            [FIXTURE_CLASSIFY_BYTES],
+            max_seconds=5.0,
+        )
+        assert ok_resp["status"] == "ok"
+        assert ok_resp["scores"] == [0.91, 0.09]
+    finally:
+        await server.stop()

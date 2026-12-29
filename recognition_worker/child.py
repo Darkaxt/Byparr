@@ -11,8 +11,10 @@ import signal
 import struct
 import sys
 import threading
+from pathlib import Path
 from typing import Any, BinaryIO
 
+import recognition_worker.engines as _engines
 from recognition_worker.engines import (
     BadImageError,
     UnsupportedTaskError,
@@ -21,6 +23,7 @@ from recognition_worker.engines import (
 
 HEADER_STRUCT = struct.Struct(">I")
 _PR_SET_PDEATHSIG = 1
+MODEL_ERROR_EXIT_CODE = 3
 
 logger = logging.getLogger("recognition_worker.child")
 
@@ -34,6 +37,16 @@ def _set_parent_death_signal() -> None:
         libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
     except OSError:
         logger.warning("child_pdeathsig_failed")
+
+
+def _raise_oom_score_adj() -> None:
+    """Prefer killing the engine child over the supervisor on OOM."""
+    if sys.platform != "linux":
+        return
+    try:
+        Path("/proc/self/oom_score_adj").write_text("1000\n", encoding="utf-8")
+    except OSError:
+        logger.warning("child_oom_score_adj_failed")
 
 
 def _read_exact(stream: BinaryIO, size: int) -> bytes | None:
@@ -139,6 +152,19 @@ def _isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
     return os.fdopen(proto_in_fd, "rb"), os.fdopen(proto_out_fd, "wb")
 
 
+def _init_engine(engine_name: str) -> tuple[Any | None, int]:
+    """Create the configured engine or return an exit code on failure."""
+    model_error_cls = getattr(_engines, "ModelError", None)
+    try:
+        return create_engine(engine_name), 0
+    except Exception as exc:
+        if model_error_cls is not None and isinstance(exc, model_error_cls):
+            logger.error("child_model_error type=%s", type(exc).__name__)  # noqa: TRY400
+            return None, MODEL_ERROR_EXIT_CODE
+        logger.error("child_engine_init_failed type=%s", type(exc).__name__)  # noqa: TRY400
+        return None, 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the engine child process loop."""
     stdin, stdout = _isolate_stdio()
@@ -148,15 +174,14 @@ def main(argv: list[str] | None = None) -> int:
         stream=sys.stderr,
     )
     _set_parent_death_signal()
+    _raise_oom_score_adj()
 
     args = sys.argv[1:] if argv is None else argv
     engine_name = args[0] if args else os.environ.get("WORKER_ENGINE", "fixture")
 
-    try:
-        engine = create_engine(engine_name)
-    except Exception as exc:
-        logger.error("child_engine_init_failed type=%s", type(exc).__name__)  # noqa: TRY400
-        return 1
+    engine, init_code = _init_engine(engine_name)
+    if engine is None:
+        return init_code
 
     _write_message(
         stdout,

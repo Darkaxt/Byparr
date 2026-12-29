@@ -23,10 +23,9 @@ def main() -> int:
     address = os.environ.get("WORKER_ADDRESS", DEFAULT_ADDRESS)
     engine_name = os.environ.get("WORKER_ENGINE", DEFAULT_ENGINE)
     try:
-        asyncio.run(run_server(address=address, engine_name=engine_name))
+        return asyncio.run(run_server(address=address, engine_name=engine_name))
     except KeyboardInterrupt:
         return 0
-    return 0
 
 
 if __name__ == "__main__":

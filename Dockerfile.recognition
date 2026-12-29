@@ -1,0 +1,18 @@
+# Isolated recognition worker image; built offline from locked, hash-checked wheels.
+FROM python:3.14-slim@sha256:8548aabd3961a19911cca28aabb3791b9301a018a99af27e5105b49db1b15b12
+COPY recognition-wheels/ /tmp/recognition-wheels/
+RUN pip install --no-cache-dir --no-index --no-deps --find-links /tmp/recognition-wheels \
+    --require-hashes --only-binary=:all: -r /tmp/recognition-wheels/requirements.txt && \
+    rm -rf /tmp/recognition-wheels
+WORKDIR /app
+COPY recognition_worker/ /app/recognition_worker/
+ENV HOME=/tmp \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    WORKER_ADDRESS=unix:/run/byparr-recognition/worker.sock \
+    WORKER_ENGINE=onnx \
+    WORKER_MODEL_DIR=/models \
+    WORKER_THREADS=2
+USER 1000:1000
+HEALTHCHECK NONE
+ENTRYPOINT ["python", "-m", "recognition_worker"]
