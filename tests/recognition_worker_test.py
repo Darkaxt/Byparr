@@ -21,6 +21,7 @@ from recognition_worker.engines.fixture import (
     FIXTURE_CRASH_BYTES,
     FIXTURE_IGNORE_CANCEL_BYTES,
     FIXTURE_MALFORMED_BYTES,
+    FIXTURE_NOISY_STDOUT_BYTES,
     FIXTURE_SIMILARITY_MATCH_BYTES,
     FIXTURE_SIMILARITY_MISS_BYTES,
     FIXTURE_SIMILARITY_QUERY_BYTES,
@@ -351,6 +352,16 @@ def test_recorded_frames_byte_for_byte() -> None:
                 "labels": ["a", "b"],
                 "images": [10],
                 "deadlineMs": 0,
+            }
+        ).encode(),
+        json.dumps(
+            {
+                "v": 1,
+                "op": "recognize",
+                "task": "classify",
+                "labels": ["a", "b"],
+                "images": [10],
+                "deadlineMs": 60_001,
             }
         ).encode(),
     ],
@@ -806,6 +817,415 @@ async def test_linux_stale_socket_and_sigterm(tmp_path: Path) -> None:
         await asyncio.wait_for(proc.wait(), timeout=MAX_SIGTERM_SECONDS)
         assert time.monotonic() - t0 < MAX_SIGTERM_SECONDS
         assert not sock_path.exists()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+@pytest.mark.asyncio
+async def test_noisy_stdout_engine_does_not_corrupt_pipe() -> None:
+    """An engine that prints and writes to fd 1 does not corrupt the protocol pipe."""
+    server = WorkerServer("tcp:127.0.0.1:0", "fixture")
+    await server.start()
+    try:
+        addr = server.bound_address
+        await _wait_until_ready(addr)
+
+        resp = await _send_and_read(
+            addr,
+            {
+                "v": 1,
+                "op": "recognize",
+                "task": "classify",
+                "labels": ["a", "b"],
+                "images": [len(FIXTURE_NOISY_STDOUT_BYTES)],
+                "deadlineMs": 5000,
+            },
+            [FIXTURE_NOISY_STDOUT_BYTES],
+        )
+        assert resp["status"] == "ok"
+        assert resp["scores"] == [0.75, 0.25]
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_bad_json_frames_do_not_leak_connection_slots() -> None:
+    """Six deeply nested and six huge-integer frames do not exhaust the 4-slot cap."""
+    server = WorkerServer("tcp:127.0.0.1:0", "fixture")
+    await server.start()
+    try:
+        addr = server.bound_address
+        await _wait_until_ready(addr)
+
+        nested = (b"[" * 2000) + (b"]" * 2000)
+        huge_int = b'{"v":1,"op":"probe","x":' + (b"9" * 5000) + b"}"
+
+        for raw_body in (*([nested] * 6), *([huge_int] * 6)):
+            reader, writer = await _open_tcp(addr)
+            try:
+                writer.write(HEADER_STRUCT.pack(len(raw_body)) + raw_body)
+                await asyncio.wait_for(writer.drain(), timeout=2.0)
+                assert await asyncio.wait_for(reader.read(16), timeout=2.0) == b""
+            finally:
+                writer.close()
+
+        probe = await _send_and_read(addr, {"v": 1, "op": "probe"}, max_seconds=2.0)
+        assert probe["status"] == "ok"
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_blocked_stdin_child_ends_on_deadline_and_half_close() -> None:
+    """A child that stops reading stdin is killed on deadline and half-close."""
+    stub_code = (
+        "import json, os, struct, sys, time; "
+        "b = json.dumps({'op':'ready','pid':os.getpid(),'name':'stub',"
+        "'model':'stub','tasks':['classify']}).encode(); "
+        "sys.stdout.buffer.write(struct.pack('>I', len(b)) + b); "
+        "sys.stdout.buffer.flush(); "
+        "time.sleep(30)"
+    )
+    large_image = b"x" * (512 * 1024)
+    server = WorkerServer(
+        "tcp:127.0.0.1:0",
+        "fixture",
+        cancel_grace=0.3,
+        child_command=[sys.executable, "-c", stub_code],
+    )
+    await server.start()
+    try:
+        addr = server.bound_address
+        await _wait_until_ready(addr)
+
+        # 1. Deadline ends a blocked stdin write and kills the child.
+        pid1 = server.child_pid
+        assert pid1 is not None
+        reader, writer = await _open_tcp(addr)
+        try:
+            writer.write(
+                encode_frame(
+                    {
+                        "v": 1,
+                        "op": "recognize",
+                        "task": "classify",
+                        "labels": ["a", "b"],
+                        "images": [len(large_image)],
+                        "deadlineMs": 200,
+                    }
+                )
+            )
+            writer.write(large_image)
+            await asyncio.wait_for(writer.drain(), timeout=2.0)
+            assert await asyncio.wait_for(reader.read(16), timeout=3.0) == b""
+        finally:
+            writer.close()
+        assert not _pid_exists(pid1)
+
+        # 2. Half-close ends a blocked stdin write and kills the child.
+        await _wait_until_ready(addr, max_seconds=10.0)
+        pid2 = server.child_pid
+        assert pid2 is not None
+        assert pid2 != pid1
+        reader, writer = await _open_tcp(addr)
+        try:
+            writer.write(
+                encode_frame(
+                    {
+                        "v": 1,
+                        "op": "recognize",
+                        "task": "classify",
+                        "labels": ["a", "b"],
+                        "images": [len(large_image)],
+                        "deadlineMs": 5000,
+                    }
+                )
+            )
+            writer.write(large_image)
+            await asyncio.wait_for(writer.drain(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            writer.write_eof()
+            assert await asyncio.wait_for(reader.read(16), timeout=3.0) == b""
+        finally:
+            writer.close()
+        assert not _pid_exists(pid2)
+
+        await _wait_until_ready(addr, max_seconds=10.0)
+        assert server.child_pid is not None
+        assert server.child_pid != pid2
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_child_reply_kills_child_and_recovers() -> None:
+    """A child returning a malformed pipe message is killed, returns failed, and restarts."""
+    bad_child = (
+        "import json, os, struct, sys; "
+        "b = json.dumps({'op':'ready','pid':os.getpid(),'name':'stub',"
+        "'model':'stub','tasks':['classify']}).encode(); "
+        "sys.stdout.buffer.write(struct.pack('>I', len(b)) + b); "
+        "sys.stdout.buffer.flush(); "
+        "hdr = sys.stdin.buffer.read(4); "
+        "n = struct.unpack('>I', hdr)[0]; "
+        "sys.stdin.buffer.read(n); "
+        "bad = json.dumps({'op':'result','status':'bogus','scores':'nope'}).encode(); "
+        "sys.stdout.buffer.write(struct.pack('>I', len(bad)) + bad); "
+        "sys.stdout.buffer.flush()"
+    )
+    server = WorkerServer(
+        "tcp:127.0.0.1:0",
+        "fixture",
+        initial_backoff=0.1,
+        child_command=[sys.executable, "-c", bad_child],
+    )
+    await server.start()
+    try:
+        addr = server.bound_address
+        await _wait_until_ready(addr)
+        old_pid = server.child_pid
+        assert old_pid is not None
+
+        resp = await _send_and_read(
+            addr,
+            {
+                "v": 1,
+                "op": "recognize",
+                "task": "classify",
+                "labels": ["a", "b"],
+                "images": [4],
+                "deadlineMs": 5000,
+            },
+            [b"abcd"],
+            max_seconds=5.0,
+        )
+        assert resp["status"] == "failed"
+        assert not _pid_exists(old_pid)
+
+        await _wait_until_ready(addr, max_seconds=10.0)
+        assert server.child_pid is not None
+        assert server.child_pid != old_pid
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_ignore_cancel_job_and_during_start() -> None:
+    """stop() kills stuck child during a job and kills a child being spawned, under 5 s."""
+    # 1. Stop during a running job that ignores cancellation.
+    server = WorkerServer("tcp:127.0.0.1:0", "fixture", cancel_grace=0.4)
+    await server.start()
+    addr = server.bound_address
+    await _wait_until_ready(addr)
+    child_pid = server.child_pid
+    assert child_pid is not None
+
+    _reader, writer = await _open_tcp(addr)
+    try:
+        writer.write(
+            encode_frame(
+                {
+                    "v": 1,
+                    "op": "recognize",
+                    "task": "classify",
+                    "labels": ["a", "b"],
+                    "images": [len(FIXTURE_IGNORE_CANCEL_BYTES)],
+                    "deadlineMs": 5000,
+                }
+            )
+        )
+        writer.write(FIXTURE_IGNORE_CANCEL_BYTES)
+        await asyncio.wait_for(writer.drain(), timeout=2.0)
+        await asyncio.sleep(0.1)
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(server.stop(), timeout=MAX_SIGTERM_SECONDS)
+        assert time.monotonic() - t0 < MAX_SIGTERM_SECONDS
+        assert not _pid_exists(child_pid)
+    finally:
+        writer.close()
+
+    # 2. Stop while child is still starting.
+    slow_start = "import time; time.sleep(30)"
+    server2 = WorkerServer(
+        "tcp:127.0.0.1:0",
+        "fixture",
+        child_command=[sys.executable, "-c", slow_start],
+    )
+    await server2.start()
+    await asyncio.sleep(0.15)
+    t0 = time.monotonic()
+    await asyncio.wait_for(server2.stop(), timeout=MAX_SIGTERM_SECONDS)
+    assert time.monotonic() - t0 < MAX_SIGTERM_SECONDS
+    assert server2.child_pid is None
+
+
+@pytest.mark.asyncio
+async def test_idle_child_death_restarts_automatically() -> None:
+    """A child that dies while idle is restarted by the watcher without a probe."""
+    server = WorkerServer("tcp:127.0.0.1:0", "fixture", initial_backoff=0.1)
+    await server.start()
+    try:
+        addr = server.bound_address
+        await _wait_until_ready(addr)
+        old_pid = server.child_pid
+        assert old_pid is not None
+
+        # Kill the idle child directly.
+        if sys.platform == "win32":
+            os.kill(old_pid, signal.SIGTERM)
+        else:
+            os.kill(old_pid, signal.SIGKILL)
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if server.child_pid is not None and server.child_pid != old_pid:
+                break
+            await asyncio.sleep(0.05)
+        assert server.child_pid is not None
+        assert server.child_pid != old_pid
+    finally:
+        await server.stop()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Unix socket backlog test runs in the Linux container",
+)
+@pytest.mark.asyncio
+async def test_linux_full_backlog_and_regular_file_not_removed(tmp_path: Path) -> None:
+    """Regular file and live Unix socket with full backlog are not removed."""
+    reg_file = tmp_path / "not-a-socket"
+    reg_file.write_text("keep", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="path_not_socket"):
+        await WorkerServer(f"unix:{reg_file}", "fixture").start()
+    assert reg_file.exists()
+
+    busy_sock_path = tmp_path / "backlog.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(busy_sock_path))
+    listener.listen(1)
+    fillers: list[socket.socket] = []
+    try:
+        for _ in range(16):
+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cli.settimeout(0.0)
+            with contextlib.suppress(BlockingIOError, OSError):
+                cli.connect(str(busy_sock_path))
+            fillers.append(cli)
+        with pytest.raises(RuntimeError, match="socket_in_use"):
+            await WorkerServer(f"unix:{busy_sock_path}", "fixture").start()
+        assert busy_sock_path.exists()
+    finally:
+        for cli in fillers:
+            cli.close()
+        listener.close()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="SIGTERM lifecycle test runs in the Linux container",
+)
+@pytest.mark.asyncio
+async def test_linux_sigterm_during_ignore_cancel_job(tmp_path: Path) -> None:
+    """SIGTERM during a stuck job exits within 5 s and removes the socket."""
+    sock_path = tmp_path / "sigterm.sock"
+    env = dict(os.environ)
+    env["WORKER_ADDRESS"] = f"unix:{sock_path}"
+    env["WORKER_ENGINE"] = "fixture"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "recognition_worker",
+        env=env,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                r, w = await asyncio.wait_for(
+                    asyncio.open_unix_connection(str(sock_path)),
+                    timeout=1.0,
+                )
+                w.write(encode_frame({"v": 1, "op": "probe"}))
+                await w.drain()
+                raw = await read_frame(r, max_seconds=1.0)
+                w.close()
+                await w.wait_closed()
+                if json.loads(raw.decode("utf-8"))["status"] == "ok":
+                    break
+            except OSError:
+                await asyncio.sleep(0.05)
+
+        _r_job, w_job = await asyncio.wait_for(
+            asyncio.open_unix_connection(str(sock_path)),
+            timeout=2.0,
+        )
+        w_job.write(
+            encode_frame(
+                {
+                    "v": 1,
+                    "op": "recognize",
+                    "task": "classify",
+                    "labels": ["a", "b"],
+                    "images": [len(FIXTURE_IGNORE_CANCEL_BYTES)],
+                    "deadlineMs": 30000,
+                }
+            )
+        )
+        w_job.write(FIXTURE_IGNORE_CANCEL_BYTES)
+        await w_job.drain()
+        await asyncio.sleep(0.1)
+
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        await asyncio.wait_for(proc.wait(), timeout=MAX_SIGTERM_SECONDS)
+        assert time.monotonic() - t0 < MAX_SIGTERM_SECONDS
+        assert not sock_path.exists()
+        w_job.close()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="SIGKILL PDEATHSIG test runs in the Linux container",
+)
+@pytest.mark.asyncio
+async def test_linux_sigkill_kills_child(tmp_path: Path) -> None:
+    """SIGKILL of the main process kills the child within 2 s."""
+    sock_kill = tmp_path / "sigkill.sock"
+    env = dict(os.environ)
+    env["WORKER_ADDRESS"] = f"unix:{sock_kill}"
+    env["WORKER_ENGINE"] = "fixture"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "recognition_worker",
+        env=env,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert proc.stderr is not None
+        child_pid = 0
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and child_pid == 0:
+            line = await asyncio.wait_for(proc.stderr.readline(), timeout=2.0)
+            text = line.decode("utf-8", errors="ignore")
+            if "child_ready pid=" in text:
+                child_pid = int(text.split("child_ready pid=")[1].split()[0])
+        assert child_pid > 0
+
+        proc.kill()
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline and _pid_exists(child_pid):  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+        assert not _pid_exists(child_pid)
     finally:
         if proc.returncode is None:
             proc.kill()

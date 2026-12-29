@@ -125,8 +125,23 @@ def _stdin_reader(
         job_queue.put(None)
 
 
+def _isolate_stdio() -> tuple[BinaryIO, BinaryIO]:
+    """Move protocol pipes to private fds and point fd 1 to stderr, fd 0 to devnull."""
+    proto_in_fd = os.dup(0)
+    proto_out_fd = os.dup(1)
+    os.dup2(2, 1)
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
+    sys.stdout = sys.stderr
+    return os.fdopen(proto_in_fd, "rb"), os.fdopen(proto_out_fd, "wb")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the engine child process loop."""
+    stdin, stdout = _isolate_stdio()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -142,9 +157,6 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         logger.error("child_engine_init_failed type=%s", type(exc).__name__)  # noqa: TRY400
         return 1
-
-    stdin = sys.stdin.buffer
-    stdout = sys.stdout.buffer
 
     _write_message(
         stdout,

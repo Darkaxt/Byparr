@@ -17,6 +17,7 @@ FIXTURE_CRASH_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-crash"
 FIXTURE_BAD_IMAGE_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-bad-image"
 FIXTURE_UNSUPPORTED_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-unsupported"
 FIXTURE_MALFORMED_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-malformed"
+FIXTURE_NOISY_STDOUT_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-noisy-stdout"
 FIXTURE_CLASSIFY_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-classify"
 FIXTURE_SIMILARITY_QUERY_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-sim-query"
 FIXTURE_SIMILARITY_MATCH_BYTES: Final[bytes] = b"\x89PNG\r\n\x1a\nfixture-sim-match"
@@ -34,6 +35,7 @@ _BEHAVIOR_TABLE: Final[dict[str, str]] = {
     _sha256(FIXTURE_BAD_IMAGE_BYTES): "bad_image",
     _sha256(FIXTURE_UNSUPPORTED_BYTES): "unsupported",
     _sha256(FIXTURE_MALFORMED_BYTES): "malformed",
+    _sha256(FIXTURE_NOISY_STDOUT_BYTES): "noisy_stdout",
 }
 
 _SCORE_TABLE: Final[dict[str, list[float]]] = {
@@ -52,15 +54,23 @@ def _deterministic_score(seed_bytes: bytes, salt: bytes) -> float:
     return round(value, 6)
 
 
+def _sleep_until_cancelled(cancelled: threading.Event) -> list[float] | None:
+    deadline = time.monotonic() + _SLEEP_SECONDS
+    while time.monotonic() < deadline:
+        if cancelled.wait(_POLL_STEP_SECONDS):
+            return []
+    return None
+
+
+def _noisy_stdout_scores() -> list[float]:
+    print("fixture_engine_stdout_noise")  # noqa: T201
+    os.write(1, b"fixture_engine_fd1_noise\n")
+    return [0.75, 0.25]
+
+
 def _apply_behavior(behavior: str | None, cancelled: threading.Event) -> list[float] | None:
-    if behavior is None:
-        return None
     if behavior == "sleep":
-        deadline = time.monotonic() + _SLEEP_SECONDS
-        while time.monotonic() < deadline:
-            if cancelled.wait(_POLL_STEP_SECONDS):
-                return []
-        return None
+        return _sleep_until_cancelled(cancelled)
     if behavior == "ignore_cancel":
         time.sleep(_IGNORE_CANCEL_SECONDS)
         return []
@@ -72,6 +82,8 @@ def _apply_behavior(behavior: str | None, cancelled: threading.Event) -> list[fl
         raise UnsupportedTaskError("fixture_unsupported")
     if behavior == "malformed":
         return [1.5, -0.5]
+    if behavior == "noisy_stdout":
+        return _noisy_stdout_scores()
     return None
 
 

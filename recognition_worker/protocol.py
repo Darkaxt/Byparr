@@ -16,6 +16,7 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGES = 17
 MAX_CONNECTIONS = 4
+MAX_DEADLINE_MS = 60_000
 
 FRAME_TIMEOUT_SECONDS = 2.0
 IMAGES_TIMEOUT_SECONDS = 5.0
@@ -106,7 +107,7 @@ def parse_request(raw: bytes) -> ProbeRequest | RecognizeRequest:
     """Parse and validate a raw UTF-8 JSON request frame."""
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ProtocolError("invalid_json") from exc
 
     if not isinstance(data, dict):
@@ -157,7 +158,7 @@ def _parse_recognize_request(data: dict[str, Any]) -> RecognizeRequest:
         lengths.append(item)
 
     deadline_ms = data.get("deadlineMs")
-    if not _is_strict_int(deadline_ms) or deadline_ms <= 0:
+    if not _is_strict_int(deadline_ms) or not (1 <= deadline_ms <= MAX_DEADLINE_MS):
         raise ProtocolError("invalid_deadline")
 
     return RecognizeRequest(
