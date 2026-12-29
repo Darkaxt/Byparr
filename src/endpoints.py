@@ -130,7 +130,9 @@ async def dispatch_item(
         request.transport == "auto"
         and (request.cmd != "request.get" or request.has_scripts)
     ):
-        return await _browse(request, browser, http_request)
+        return await run_until_disconnect(
+            _browse(request, browser, http_request), http_request
+        )
 
     request_id = (
         getattr(http_request.state, "byparr_request_id", None)
@@ -307,7 +309,10 @@ async def _run_scripted_request(
     disconnect = None
     try:
         async with asyncio.timeout(request.max_timeout):
-            if http_request is not None:
+            watched = http_request is not None and getattr(
+                http_request.state, "byparr_watched", False
+            )
+            if http_request is not None and not watched:
                 disconnect = asyncio.create_task(wait_for_disconnect(http_request))
                 done, _ = await asyncio.wait(
                     (operation, disconnect), return_when=asyncio.FIRST_COMPLETED
