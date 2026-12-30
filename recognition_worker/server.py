@@ -39,6 +39,7 @@ CANCEL_GRACE_SECONDS = 2.0
 INITIAL_BACKOFF_SECONDS = 0.5
 MAX_BACKOFF_SECONDS = 30.0
 CHILD_START_TIMEOUT_SECONDS = 60.0
+PIPE_CLOSE_SECONDS = 0.5
 MODEL_ERROR_EXIT_CODE = 3
 _MAX_PORT = 65535
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -159,6 +160,19 @@ async def _write_pipe_message(
         for chunk in extra:
             writer.write(chunk)
     await writer.drain()
+
+
+async def _wait_child_end(proc: asyncio.subprocess.Process) -> None:
+    """Wait for the exit of a child and for its pipes, which close a little later."""
+    await proc.wait()
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    proc.stdin.close()
+    # The limit is for a pipe that a process of the engine still holds.
+    with contextlib.suppress(OSError, TimeoutError):
+        async with asyncio.timeout(PIPE_CLOSE_SECONDS):
+            await proc.stdout.read()
+            await proc.stdin.wait_closed()
 
 
 def _parse_ready_message(msg: dict[str, Any]) -> tuple[int, EngineInfo]:
@@ -383,7 +397,7 @@ class WorkerServer:
                         await asyncio.wait_for(proc.wait(), timeout=1.0)
                     except TimeoutError:
                         proc.kill()
-                        await proc.wait()
+                await _wait_child_end(proc)
                 if proc.returncode == MODEL_ERROR_EXIT_CODE:
                     logger.error(  # noqa: TRY400
                         "worker_model_error exit_code=%d",
@@ -395,9 +409,10 @@ class WorkerServer:
             logger.error("child_start_failed type=%s", type(exc).__name__)  # noqa: TRY400
             return False
         except BaseException:
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+            if proc is not None:
+                if proc.returncode is None:
+                    proc.kill()
+                await _wait_child_end(proc)
             raise
 
         child = _ChildProcess(proc=proc, pid=pid, info=info)
@@ -417,6 +432,7 @@ class WorkerServer:
             self._child = None
             logger.info("child_crashed pid=%d", child.pid)
             self._schedule_restart(use_backoff=True)
+            await _wait_child_end(child.proc)
 
     async def _kill_child(self, child: _ChildProcess | None = None) -> None:
         target = self._child if child is None else child
@@ -427,13 +443,13 @@ class WorkerServer:
         if target.proc.returncode is None:
             target.proc.kill()
             logger.info("child_killed pid=%d", target.pid)
-        await target.proc.wait()
+        await _wait_child_end(target.proc)
 
     async def _reap_dead_child(self, child: _ChildProcess) -> bool:
         if self._child is not child:
             return False
         self._child = None
-        await child.proc.wait()
+        await _wait_child_end(child.proc)
         logger.info("child_crashed pid=%d", child.pid)
         return True
 
