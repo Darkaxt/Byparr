@@ -82,7 +82,7 @@ async def view_server():
 
 
 @asynccontextmanager
-async def held(page, seconds: int = 60):
+async def held(page, seconds: int = 60, kind: str = "fixture"):
     """Hold a freshly loaded check open for a person."""
     await page.goto(SITE + "/check")
 
@@ -94,7 +94,7 @@ async def held(page, seconds: int = 60):
             page,
             request_id=ID,
             key=KEY,
-            kind="fixture",
+            kind=kind,
             cleared=cleared,
             timer=TimeoutTimer(duration=seconds),
         )
@@ -185,6 +185,7 @@ async def through_the_view(page, context) -> None:
     assert not await picture.is_visible()
     async with asyncio.timeout(90), held(page) as task:
         await picture.wait_for(state="visible", timeout=15000)
+        assert await view.locator("#kind").text_content() == "Check: fixture"
         assert view.url == VIEW + "/assist", "the key stayed in the address bar"
         box = await picture.bounding_box()
         scale = box["width"] / page.viewport_size["width"]
@@ -197,8 +198,9 @@ async def through_the_view(page, context) -> None:
         await ended.wait_for(timeout=10000)
         assert not await picture.is_visible()
     print("PASS check passed through the view in a real browser", flush=True)
-    async with asyncio.timeout(60), held(page) as task:
+    async with asyncio.timeout(60), held(page, kind="next") as task:
         await picture.wait_for(state="visible", timeout=15000)
+        assert await view.locator("#kind").text_content() == "Check: next"
         await view.get_by_role("button", name="Done", exact=True).click()
         assert await task is AssistOutcome.DONE
         await ended.wait_for(timeout=10000)

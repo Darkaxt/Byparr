@@ -88,7 +88,6 @@ async function readState(current) {
   current.height = state.height;
   current.until = Date.now() + state.secondsLeft * 1000;
   current.open = current.found = true;
-  if (session === current) get("kind").textContent = "Check: " + state.kind;
 }
 
 async function readPicture(current) {
@@ -99,6 +98,7 @@ async function readPicture(current) {
   if (session !== current || !current.open) { URL.revokeObjectURL(next); return; }
   const previous = picture.src;
   picture.src = next;
+  get("kind").textContent = "Check: " + answer.headers.get("X-Assist-Kind");
   if (previous) URL.revokeObjectURL(previous);
   view.hidden = false;
   if (!current.quiet) say("Operate the page below. Press Done when the check is passed.");

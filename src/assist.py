@@ -433,7 +433,12 @@ async def assist_picture(request: Request, request_id: str) -> Response:
         return _refused()
     if picture is None:
         return _answer({"detail": "No picture available"}, 503)
-    return Response(picture, media_type="image/jpeg", headers=HEADERS)
+    # One check can follow another between two readings of the state.
+    return Response(
+        picture,
+        media_type="image/jpeg",
+        headers=HEADERS | {"X-Assist-Kind": session.kind},
+    )
 
 
 async def _read_input(request: Request) -> PersonInput | None:

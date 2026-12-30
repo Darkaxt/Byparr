@@ -234,7 +234,7 @@ A client of your own can use the same addresses as the page, with the key in the
 | Request | Answer |
 |---|---|
 | `GET /assist/ID` | `kind`, `width`, `height` and `secondsLeft` |
-| `GET /assist/ID/picture` | The page as JPEG, or 503 when there is no picture at the moment |
+| `GET /assist/ID/picture` | The page as JPEG, with the `kind` in the header `X-Assist-Kind`, or 503 when there is no picture at the moment |
 | `POST /assist/ID/input` | 202 when accepted, 422 when invalid, 415 when it is not JSON, 429 when 8 inputs already wait |
 
 An input is `{"type":"click","x":100,"y":80}`, `{"type":"text","text":"abc"}` with at

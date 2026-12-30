@@ -436,11 +436,24 @@ async def test_state_and_picture() -> None:
         picture = await web.get(f"/assist/{ID}/picture", headers=key())
         assert picture.content == JPEG
         assert picture.headers["content-type"] == "image/jpeg"
+        assert picture.headers["x-assist-kind"] == state.json()["kind"]
         for answer in (state, picture):
             assert answer.headers["cache-control"] == "no-store"
             assert answer.headers["x-content-type-options"] == "nosniff"
             assert answer.headers["referrer-policy"] == "no-referrer"
             assert "access-control-allow-origin" not in answer.headers
+
+
+@pytest.mark.asyncio
+async def test_a_picture_names_its_own_check() -> None:
+    """A reader that never saw the first check end still names the second one."""
+    async with asyncio.timeout(TEST_SECONDS), client() as web:
+        for kind in ("first", "second"):
+            async with running(FakePage(), kind=kind):
+                picture = await web.get(f"/assist/{ID}/picture", headers=key())
+                assert picture.headers["x-assist-kind"] == kind
+        refused = await web.get(f"/assist/{ID}/picture", headers=key())
+        assert "x-assist-kind" not in refused.headers
 
 
 @pytest.mark.asyncio
