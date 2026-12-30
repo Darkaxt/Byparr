@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.middleware.gzip import GZipMiddleware
 
 from src.consts import (
+    ASSIST_ORIGIN,
     HOST,
     LOG_LEVEL,
     PORT,
@@ -150,6 +151,11 @@ if RECOGNITION_BACKEND != "off":
         set_recognition_probe(_recognition_service.probe_status)
         app.include_router(router=build_recognition_router(_recognition_service))
         document_requests(app)
+
+if ASSIST_ORIGIN is not None:
+    from src.assist import install as install_assist
+
+    install_assist(app)
 
 
 async def init():

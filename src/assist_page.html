@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assist</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.4 system-ui, sans-serif; }
+body { margin: 0 auto; max-width: 80rem; padding: .75rem; }
+h1 { font-size: 1.2rem; margin: 0; }
+header { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; align-items: baseline; }
+#status { min-height: 1.4em; margin: .5rem 0; font-weight: 600; }
+#picture { display: block; max-width: 100%; max-height: 70vh; outline: 2px solid; cursor: crosshair; touch-action: manipulation; }
+form, #keys { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+label { flex: 1 1 14rem; }
+input { box-sizing: border-box; width: 100%; }
+input, button { font: inherit; min-height: 2.75rem; padding: .25rem .75rem; }
+form button { align-self: end; }
+#done { font-weight: 700; border-width: 3px; }
+:focus-visible { outline: 3px solid; outline-offset: 3px; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+<h1>Assist</h1>
+<span id="kind"></span>
+<span>Time left: <span id="left">-</span></span>
+</header>
+<p id="status" role="status">Connecting.</p>
+<main id="view" hidden>
+<img id="picture" alt="The page as it is now. Click it to click the page, or use the keys below.">
+<form id="typing">
+<label>Text to type into the page
+<input id="text" maxlength="200" autocomplete="off" autocapitalize="off" spellcheck="false">
+</label>
+<button>Send</button>
+</form>
+<div id="keys" role="group" aria-label="Keys to press in the page"></div>
+<button id="done" type="button">Done</button>
+</main>
+<script>
+"use strict";
+const KEYS = {
+  "Enter": "Enter", "Tab": "Tab", "Shift+Tab": "Shift+Tab", "Space": "Space",
+  "Escape": "Escape", "Backspace": "Backspace", "Delete": "Delete",
+  "ArrowUp": "Up", "ArrowDown": "Down", "ArrowLeft": "Left", "ArrowRight": "Right",
+  "PageUp": "Page up", "PageDown": "Page down",
+};
+const ENDED = "This session has ended or the link is not valid. You can close this page.";
+const get = (id) => document.getElementById(id);
+const view = get("view"), picture = get("picture"), text = get("text");
+let session = null;
+
+const say = (message) => { if (get("status").textContent !== message) get("status").textContent = message; };
+const pause = (time) => new Promise((resolve) => setTimeout(resolve, time));
+
+function end(current, message) {
+  if (session !== current) return;
+  session = null;
+  view.hidden = true;
+  get("left").textContent = "-";
+  URL.revokeObjectURL(picture.src);
+  picture.removeAttribute("src");
+  text.value = "";
+  say(message);
+}
+
+// Leave the request mode alone: with "same-origin" the browser sends Origin: null.
+async function call(current, path, options = {}) {
+  const headers = { ...options.headers, "X-Assist-Key": current.key };
+  const answer = await fetch("/assist/" + current.id + path, { ...options, headers, cache: "no-store" });
+  if (answer.status === 404) end(current, ENDED);
+  return answer;
+}
+
+async function readState(current) {
+  const answer = await call(current, "");
+  if (!answer.ok) return;
+  const state = await answer.json();
+  current.width = state.width;
+  current.height = state.height;
+  current.until = Date.now() + state.secondsLeft * 1000;
+  if (session === current) get("kind").textContent = "Check: " + state.kind;
+}
+
+async function readPicture(current) {
+  const answer = await call(current, "/picture");
+  if (session !== current) return;
+  if (!answer.ok) { say("No picture is available at the moment. Trying again."); return; }
+  const next = URL.createObjectURL(await answer.blob());
+  if (session !== current) { URL.revokeObjectURL(next); return; }
+  const previous = picture.src;
+  picture.src = next;
+  if (previous) URL.revokeObjectURL(previous);
+  view.hidden = false;
+  if (!current.said) say("Operate the page below. Press Done when the check is passed.");
+}
+
+async function follow(current) {
+  let next = 0;
+  while (session === current) {
+    try {
+      if (Date.now() >= next) { await readState(current); next = Date.now() + 5000; }
+      if (session === current && !document.hidden) await readPicture(current);
+    } catch {
+      if (session === current) say("The connection failed. Trying again.");
+      await pause(1500);
+    }
+    await pause(500);
+  }
+}
+
+// One after another, so that inputs arrive in the order they were made.
+function send(input, message) {
+  const current = session;
+  if (!current) return;
+  current.sending = current.sending.then(async () => {
+    if (session !== current) return;
+    try {
+      const answer = await call(current, "/input", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+      });
+      if (session !== current) return;
+      current.said = true;
+      if (answer.ok) say(message);
+      else if (answer.status === 429) say("Not sent: too many inputs are waiting. Try again in a moment.");
+      else say("Not sent: the service refused this input.");
+    } catch {
+      if (session === current) say("Not sent: the connection failed.");
+    }
+  });
+}
+
+function start() {
+  const link = location.hash.slice(1);
+  if (!link) { if (!session) say("Open the complete link you were given. It works once per page load."); return; }
+  history.replaceState(null, "", location.pathname);
+  const dot = link.indexOf(".");
+  if (session) end(session, "");
+  // An ID has no other characters; anything else must not become a path.
+  if (dot < 1 || !/^[0-9A-Za-z-]+$/.test(link.slice(0, dot))) { say(ENDED); return; }
+  session = { id: link.slice(0, dot), key: link.slice(dot + 1), sending: Promise.resolve(), said: false };
+  say("Connecting.");
+  follow(session);
+}
+
+picture.addEventListener("click", (event) => {
+  if (!session || !session.width) return;
+  const box = picture.getBoundingClientRect();
+  const place = (offset, shown, real) => Math.min(Math.max(offset / shown * real, 0), real - 1);
+  send({
+    type: "click",
+    x: place(event.clientX - box.left, box.width, session.width),
+    y: place(event.clientY - box.top, box.height, session.height),
+  }, "Click sent.");
+});
+get("typing").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!text.value) return;
+  send({ type: "text", text: text.value }, "Text sent.");
+  text.value = "";
+});
+for (const [key, name] of Object.entries(KEYS)) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = name;
+  button.addEventListener("click", () => send({ type: "key", key }, name + " sent."));
+  get("keys").append(button);
+}
+get("done").addEventListener("click", () => send({ type: "done" }, "Done sent. The service is looking at the page again."));
+setInterval(() => {
+  if (!session || !session.until) return;
+  const left = Math.max(0, Math.round((session.until - Date.now()) / 1000));
+  get("left").textContent = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
+}, 500);
+addEventListener("hashchange", start);
+start();
+</script>
+</body>
+</html>

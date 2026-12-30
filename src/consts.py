@@ -1,8 +1,24 @@
 import logging
+import re
+from ipaddress import ip_address
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+ORIGIN = re.compile(r"(https?)://([a-z0-9.-]+|\[[0-9a-f:.]+\])(?::([0-9]{1,5}))?")
+MAX_PORT = 65535
+
+
+def is_loopback(host: str) -> bool:
+    """Recognize this machine's own names and addresses."""
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 class Settings(BaseSettings):
@@ -32,6 +48,31 @@ class Settings(BaseSettings):
     recognition_address: str = "unix:/run/byparr-recognition/worker.sock"
     recognition_mock: str | None = None
 
+    assist_origin: str | None = None
+
+    @field_validator("assist_origin")
+    @classmethod
+    def one_origin(cls, value: str | None) -> str | None:
+        """Accept one safe address and write it as browsers do in Origin."""
+        if not value:
+            return None
+        match = ORIGIN.fullmatch(value.lower())
+        if match is None or not 0 < int(match[3] or 1) <= MAX_PORT:
+            message = (
+                "ASSIST_ORIGIN must be scheme://host or scheme://host:port, "
+                "without user, path or query"
+            )
+            raise ValueError(message)
+        scheme, host, port = match.groups()
+        if scheme == "http" and not is_loopback(host):
+            message = "ASSIST_ORIGIN must use https, or http for a loopback address"
+            raise ValueError(message)
+        if host.startswith("["):
+            host = f"[{ip_address(host.strip('[]')).compressed}]"
+        default = 443 if scheme == "https" else 80
+        suffix = f":{int(port)}" if port and int(port) != default else ""
+        return f"{scheme}://{host}{suffix}"
+
 
 settings = Settings()
 
@@ -59,3 +100,5 @@ RECOGNITION_BACKEND = settings.recognition_backend
 RECOGNITION_QUEUE = settings.recognition_queue
 RECOGNITION_ADDRESS = settings.recognition_address
 RECOGNITION_MOCK = settings.recognition_mock
+
+ASSIST_ORIGIN = settings.assist_origin
