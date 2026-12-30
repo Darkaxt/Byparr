@@ -402,5 +402,16 @@ and 2 GiB. They show the order of magnitude on one machine and are no guarantee.
 | Browser requests beside a constantly busy worker | 9 to 13 % slower |
 | Fast endpoints beside a constantly busy worker, 95th percentile | under 20 ms |
 
+Processor time the worker used for one request, read from its container's CPU counter in
+the same run. It can be more than the time on the clock, as two threads work at once:
+
+| Request | CPU time |
+|---|---|
+| `classify` with 4 labels / 32 labels | 0.13 s / 0.33 s |
+| `similarity` with 1 candidate / 16 small candidates | 0.22 s / 1.6 s |
+| The largest `similarity` request, 16 large RGB PNG | 5.0 s |
+
+There is no CPU reading for the lossless WebP request.
+
 The largest requests come close to the default time limit of 10 seconds: give them a
 higher `X-Timeout-Ms`.
