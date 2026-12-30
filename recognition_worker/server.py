@@ -22,6 +22,7 @@ from recognition_worker.protocol import (
     IMAGES_TIMEOUT_SECONDS,
     MAX_CONNECTIONS,
     MAX_FRAME_BYTES,
+    VALID_STATUSES,
     ProbeRequest,
     ProtocolError,
     RecognizeRequest,
@@ -167,6 +168,16 @@ def _parse_ready_message(msg: dict[str, Any]) -> tuple[int, EngineInfo]:
         name=str(msg["name"]),
         model=str(msg["model"]),
         tasks=tuple(str(t) for t in msg["tasks"]),
+    )
+    # Every answer repeats these: refuse an engine that leaves no room for the
+    # longest status.
+    encode_frame(
+        make_response(
+            max(VALID_STATUSES, key=len),
+            name=info.name,
+            model=info.model,
+            tasks=info.tasks,
+        )
     )
     return int(msg["pid"]), info
 

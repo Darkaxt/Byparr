@@ -721,6 +721,60 @@ async def test_corrupt_child_reply_kills_child_and_recovers(bad_reply: str) -> N
 
 
 @pytest.mark.asyncio
+async def test_engine_too_long_to_report_is_a_failed_start(tmp_path: Path) -> None:
+    """Engine details that leave no room for an answer are refused; probes go on."""
+    # The first child is fine and ends on its first job. The next ones fill the frame.
+    child = (
+        "import json, os, pathlib, struct, sys; "
+        "seen = pathlib.Path(sys.argv[1]); "
+        "msg = {'op':'ready','pid':os.getpid(),'name':'small','model':'stub','tasks':['classify']}; "
+        "dump = lambda: json.dumps(msg, separators=(',', ':')).encode(); "
+        "msg['name'] += 'x' * (65536 - len(dump())) if seen.exists() else ''; "
+        "seen.touch(); "
+        "b = dump(); "
+        "sys.stdout.buffer.write(struct.pack('>I', len(b)) + b); "
+        "sys.stdout.buffer.flush(); "
+        "sys.stdin.buffer.read(4)"
+    )
+    server = WorkerServer(
+        "tcp:127.0.0.1:0",
+        "fixture",
+        initial_backoff=0.05,
+        child_command=[sys.executable, "-c", child, str(tmp_path / "seen")],
+    )
+    spawn = server._spawn_child  # noqa: SLF001
+    starts: asyncio.Queue[bool] = asyncio.Queue()
+
+    async def watched_spawn() -> bool:
+        started = await spawn()
+        starts.put_nowait(started)
+        return started
+
+    server._spawn_child = watched_spawn  # noqa: SLF001
+    await server.start()
+    try:
+        addr = server.bound_address
+        first = await _wait_until_ready(addr)
+        assert await starts.get()
+        job = {
+            "v": 1,
+            "op": "recognize",
+            "task": "classify",
+            "labels": ["a", "b"],
+            "images": [4],
+            "deadlineMs": 5000,
+        }
+        assert (await _send_and_read(addr, job, [b"abcd"]))["status"] == "failed"
+
+        await asyncio.wait_for(starts.get(), timeout=10.0)
+        probe = await _send_and_read(addr, {"v": 1, "op": "probe"})
+        assert probe == {**first, "status": "starting"}
+        assert (await _send_and_read(addr, job, [b"abcd"]))["status"] == "starting"
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
 async def test_stop_during_ignore_cancel_job_and_during_start() -> None:
     """stop() kills stuck child during a job and kills a child being spawned, under 5 s."""
     # 1. Stop during a running job that ignores cancellation.
