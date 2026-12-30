@@ -14,6 +14,8 @@ operation's current position without resubmitting it.
 Optional `transport: "http"` and `transport: "auto"` provide a lightweight
 HTTP path without changing the default browser behaviour. See the
 [HTTP transport contract and qualification](docs/http-transport.md).
+Picture recognition, reports of checks that are left on a page and help from a
+person are optional and off by default. See [below](#recognition-check-reports-and-assist).
 Upstream usage instructions are retained below.
 
 <p align="center">
@@ -34,12 +36,28 @@ Upstream usage instructions are retained below.
 | `PROXY_PASSWORD`     | None      | Password for proxy authentication.                                                                                                                                |
 | `OWUI_API_KEY`       | None      | Bearer token for `/load` endpoint authentication. Must match `EXTERNAL_WEB_LOADER_API_KEY` in Open WebUI.                                                         |
 | `BROWSER_LOCALE`     | None      | Override the browser's language with a [BCP-47](https://www.rfc-editor.org/rfc/bcp/bcp47.txt) tag, e.g. `en-US`, `de-DE`, `fr-FR`. When unset, the locale is derived from the egress country. |
+| `CHALLENGE_REPORT`   | `false`   | Name a check that was still on the page in browser answers. See [the guide](docs/visual-recognition.md#check-report).                                             |
+| `ASSIST_ORIGIN`      | None      | Address at which a person may operate a page held at a check, e.g. `https://byparr.example.org`. Needs [a proxy](docs/visual-recognition.md#assist-behind-a-proxy). |
+| `RECOGNITION_BACKEND` | `off`     | `worker` switches `/v1/recognize` on, `mock` gives prepared answers for tests. See [the guide](docs/visual-recognition.md#the-recognition-worker).                |
+| `RECOGNITION_ADDRESS` | `unix:/run/byparr-recognition/worker.sock` | Where the recognition worker listens.                                                                                                                             |
+| `RECOGNITION_QUEUE`  | `4`       | How many recognition requests may wait, 0 to 16.                                                                                                                  |
 
 #### Browser language
 
 Set `BROWSER_LOCALE` to a [BCP-47](https://www.rfc-editor.org/rfc/bcp/bcp47.txt) language tag like `en-US`, `de-DE`, `fr-FR`, `pl-PL`, or `zh-CN` to fix the browser's language and `Accept-Language` header. When unset, Byparr derives the locale from the egress country (e.g. a French proxy â†’ `fr-FR`), keeping the browser language consistent with the exit IP.
 
 Valid tags are maintained in the [IANA Language Subtag Registry](https://www.iana.org/assignments/language-subtag-registry/language-subtag-registry). For a friendlier list, see [List of ISO 639-1 codes](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) (language) combined with an [ISO 3166-1 alpha-2](https://en.wikipedia.org/wiki/ISO_3166-1_alpha-2) region code for the full tag, e.g. `pt-BR`.
+
+## Recognition, check reports and assist
+
+Three optional parts, all off by default:
+
+- `POST /v1/recognize` compares a picture you send with labels or other pictures. It
+  never touches a page.
+- Browser answers can say which check was still on the page.
+- A person can operate a page that is held at a check, through a link with a secret key.
+
+See the [guide for callers and operators](docs/visual-recognition.md).
 
 ## Proxy Recommendation
 
