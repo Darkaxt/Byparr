@@ -144,8 +144,9 @@ stay as they are:
 
 `unresolved` means that the service knows this check but it was not passed.
 `unsupported` means that the service does not handle it. So a 200 can still carry a
-page whose form waits for a widget. No `challenge` means that no known check was seen,
-not that there is none.
+page whose form waits for a widget, and after a script of your own, a 200 can also carry
+an `unresolved` check. No `challenge` in a 200, 408 or 502 means that the service knew of
+no check at the end, not that there is none.
 
 Requests with scripts and `"transport": "auto"` report too, when the browser gave the
 answer. Answers of the HTTP transport never have the field, nor do `/load`,
@@ -154,7 +155,7 @@ answer. Answers of the HTTP transport never have the field, nor do `/load`,
 ### Assist
 
 Send `assistKey` with a `/v1` request, and the request is handed to a person when its
-page shows a check. The person sees the page as a picture and can click, type and press
+page shows an `interstitial`, a `verification_page` or a widget. The person sees the page as a picture and can click, type and press
 keys in it.
 
 Choose a new random key for every request: 22 to 128 characters of `A-Z a-z 0-9 _ -`,
@@ -180,7 +181,7 @@ wait
 1. Give the person the link `ASSIST_ORIGIN/assist#ID.KEY`. It may be opened at once: the
    page waits until there is a check, and also shows the next one when a request meets
    several. To call a person only when needed, ask `GET /assist/ID` with the key first:
-   it gives 404 until a check is there.
+   it gives 404 until there is a check to operate.
 2. The person passes the check: a click on the picture clicks the page, and there is a
    field for text and buttons for keys. The picture is new about twice a second.
 3. When a check goes away, the service notices it and the request goes on by itself.
@@ -188,35 +189,48 @@ wait
 
 | What happened | Answer to the `/v1` request |
 |---|---|
-| The check was passed | The normal answer, 200 with the page |
+| The check was passed | The normal answer |
 | No check appeared | The normal answer; nobody was needed |
-| Done, or time up, with one of the `unresolved` checks still there | 408 with `challenge` |
+| Done, or time up, with an `interstitial` or `verification_page` still there | 408 with `challenge`, `The check is still on the page` |
 | Done, or time up, with a widget still there | 200 with the page and `challenge` |
+
+Two kinds are never handed over, as there is nothing to operate. The service waits for
+them to go away by themselves. When they do not:
+
+| Still there | Answer to the `/v1` request |
+|---|---|
+| `browser_notice`, after at most 20 seconds | 502 with `challenge`, `Unresolved browser check` |
+| `cookie_redirect`, when the time is up | 408 with `challenge`, `Timed out while loading the page or solving the challenge` |
 
 For a POST, the page that answers it can be handed over as well. The POST has been sent
 by then, so these answers differ:
 
 | What happened with a POST | Answer to the `/v1` request |
 |---|---|
-| The check on the answer was passed | 409: the POST is not sent again by itself. With `replayPostOnChallenge` it is sent once more, and that answer counts; if it meets a check too that is passed, 409 |
+| The check on the answer was passed, or went away by itself | 409: the POST is not sent again by itself. With `replayPostOnChallenge` it is sent once more, and that answer counts; if it meets a check too that goes away, 409 |
 | A widget is still on the answer | 200 with the page and `challenge`; the POST is not sent again |
-| One of the `unresolved` checks is still on the answer | 408 with `challenge`, `The check is still on the page` |
-| A check is still on the page of `preflightUrl` | 408 with `challenge`, `The check is still on the preflight page; the POST was not sent` |
+| An `interstitial` or `verification_page` is still on the answer | 408 with `challenge`, `The check is still on the page` |
+| A `browser_notice` or `cookie_redirect` is still on the answer | as in the table above |
+| Any check but a `cookie_redirect` is still on the page of `preflightUrl` | 408 with `challenge`, `The check is still on the preflight page; the POST was not sent` |
+| A `cookie_redirect` is still on the page of `preflightUrl` | 408 with `challenge`, `Timed out while loading the page or solving the challenge`; the POST was not sent, but the answer does not say so |
+
+**Treat a POST that failed with 408 or 502 as possibly sent**, unless the detail says that
+the POST was not sent. The general timeout message is the same before and after the POST,
+and it can come with any check, or none, when the time ends while a page is loading.
 
 Good to know:
 
 - **Done does not make it a success.** The service looks at the page again and believes
   only the page.
 - **With a key, the service does not try the check itself.** It hands an interstitial
-  or a verification page over at once. The two other `unresolved` kinds are never
-  handed over.
+  or a verification page over at once.
 - **Others wait.** There is one browser. While a person works, every other browser
   request waits. Recognition and the HTTP transport go on.
 - `maxTimeout` may be 1 to 600 seconds here. It starts when the request gets the
   browser, not while it waits for it. Values from 1000 on are milliseconds, as
   everywhere: 600 and 600000 are the same.
 - For a POST, use `preflightUrl`: the person passes the check on that page, and the POST
-  is sent once afterwards. It is not sent while a check is left there.
+  is sent afterwards. With a key, it is not sent while a known check is left there.
 - Closing the `/v1` connection ends the session and frees the browser.
 - When the service stops, the view stops with it.
 - Anybody with the key operates that page. The key is a secret, the ID is not. Do not

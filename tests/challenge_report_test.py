@@ -192,8 +192,8 @@ def assist(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
-def watch_posts(site: Site) -> list[str]:
-    """Record each address that is really requested by POST; it shows no check."""
+def watch_posts(site: Site, answer_shows: str | None = None) -> list[str]:
+    """Record each address that is really requested by POST, and show its answer."""
     page, submitted = site.dep.page, []
     answer = page.goto.return_value
     routes: list[Callable] = []
@@ -213,7 +213,7 @@ def watch_posts(site: Site) -> list[str]:
             for call in navigation.continue_.await_args_list
         ):
             submitted.append(url)
-            site.shown = None
+            site.shown = answer_shows
         return answer
 
     page.route, page.goto = route, AsyncMock(side_effect=goto)
@@ -597,6 +597,38 @@ def test_check_left_on_the_preflight_stops_the_post(
     )
     assert submitted == []
     assert site.dep.page.goto.await_count == 1
+
+
+TIMED_OUT = "Timed out while loading the page or solving the challenge"
+NOT_SENT = "The check is still on the preflight page; the POST was not sent"
+UNATTENDED = {
+    ("browser_notice", "page"): (502, "Unresolved browser check"),
+    ("browser_notice", "answer"): (502, "Unresolved browser check"),
+    ("browser_notice", "preflight"): (408, NOT_SENT),
+    ("cookie_redirect", "page"): (408, TIMED_OUT),
+    ("cookie_redirect", "answer"): (408, TIMED_OUT),
+    ("cookie_redirect", "preflight"): (408, TIMED_OUT),
+}
+
+
+@pytest.mark.parametrize(("kind", "place"), UNATTENDED)
+def test_check_without_anything_to_operate(
+    site: Site, assist: SimpleNamespace, kind: str, place: str
+):
+    """Nobody is asked; only a preflight's own detail tells that no POST went out."""
+    site.shown = None if place == "answer" else kind
+    submitted = watch_posts(site, answer_shows=kind if place == "answer" else None)
+    job = {} if place == "page" else {"cmd": "request.post", "postData": "x=1"}
+    if place == "preflight":
+        job["preflightUrl"] = URL + "/first"
+    answer = post(**job, assistKey=KEY)
+    status, detail = UNATTENDED[kind, place]
+    assert (answer.status_code, answer.json()) == (
+        status,
+        {"detail": detail, "challenge": unresolved(kind)},
+    )
+    assert submitted == ([URL] if place == "answer" else [])
+    assert assist.calls == []
 
 
 def test_widget_passed_on_the_preflight_lets_the_post_go_once(
