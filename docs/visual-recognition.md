@@ -254,7 +254,8 @@ all give the same 404.**
 | `RECOGNITION_MOCK` | none | A JSON file with the answers of `mock` |
 
 A wrong value stops the service at the start. `mock` looks at no picture: it gives
-prepared answers, and `uncertain` for everything else.
+prepared answers. Every other picture scores 0 throughout, which is `uncertain` with
+the default `minScore` and `minMargin`.
 
 ### Assist behind a proxy
 
