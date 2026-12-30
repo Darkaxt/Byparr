@@ -5,8 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import socket
 import struct
+import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -29,111 +34,6 @@ def test_percentile_values() -> None:
     assert rb.percentile([10.0], 50.0) == 10.0
     assert rb.percentile([10.0, 20.0, 30.0, 40.0], 50.0) == 25.0
     assert rb.percentile([0.0, 100.0], 95.0) == 95.0
-
-
-def test_evaluate_relative_empty_series_fails() -> None:
-    """An empty series always produces a failed verdict."""
-    row = rb.evaluate_relative(
-        endpoint="/v1 (browser)",
-        state="busy",
-        metric="median",
-        series=rb.SeriesSummary(samples_ms=[]),
-        off_series=rb.SeriesSummary(samples_ms=[100.0, 101.0, 99.0]),
-        tolerance_pct=15.0,
-        symmetric=False,
-    )
-    assert row.verdict == "failed"
-    assert "empty" in row.note
-
-
-def test_evaluate_relative_failed_request_fails() -> None:
-    """Any failed request causes the row and overall run to fail."""
-    row = rb.evaluate_relative(
-        endpoint="/v1 (browser)",
-        state="busy",
-        metric="median",
-        series=rb.SeriesSummary(samples_ms=[100.0, 101.0], failures=1),
-        off_series=rb.SeriesSummary(samples_ms=[100.0, 101.0, 99.0]),
-        tolerance_pct=15.0,
-        symmetric=False,
-    )
-    assert row.verdict == "failed"
-    assert "1 failed" in row.note
-    assert rb.overall_verdict([], [row]) == "failed"
-
-
-def test_evaluate_relative_noise_above_tolerance_is_not_decidable() -> None:
-    """When combined bootstrap noise makes a diff above tolerance undecidable, return not decidable."""
-    # Diff is +10% (above 5% tolerance), but off noise is ~40% -> diff - noise < 5% -> not decidable
-    off = rb.SeriesSummary(samples_ms=[60.0, 100.0, 140.0, 100.0])
-    unavail = rb.SeriesSummary(samples_ms=[110.0, 111.0, 109.0, 110.0])
-    row = rb.evaluate_relative(
-        endpoint="/v1 (browser)",
-        state="unavailable",
-        metric="median",
-        series=unavail,
-        off_series=off,
-        tolerance_pct=5.0,
-        symmetric=True,
-    )
-    assert row.verdict == "not decidable"
-    assert row.off_noise_pct is not None
-    assert row.off_noise_pct > 5.0
-    assert "need ~" in row.note
-    assert rb.overall_verdict([], [row]) == "not decidable"
-    assert rb.verdict_exit_code("not decidable") == 3
-
-
-def test_evaluate_relative_passed_and_failed_bounds() -> None:
-    """Low-noise series passes when diff + noise <= tol and fails when diff - noise > tol."""
-    off = rb.SeriesSummary(samples_ms=[100.0, 100.5, 99.5, 100.0, 100.2])
-    busy_ok = rb.SeriesSummary(samples_ms=[110.0, 111.0, 109.0, 110.5, 110.0])
-    busy_bad = rb.SeriesSummary(samples_ms=[120.0, 121.0, 119.0, 120.5, 120.0])
-
-    ok_row = rb.evaluate_relative(
-        endpoint="/v1/epub",
-        state="busy",
-        metric="median",
-        series=busy_ok,
-        off_series=off,
-        tolerance_pct=15.0,
-        symmetric=False,
-    )
-    bad_row = rb.evaluate_relative(
-        endpoint="/v1/epub",
-        state="busy",
-        metric="median",
-        series=busy_bad,
-        off_series=off,
-        tolerance_pct=15.0,
-        symmetric=False,
-    )
-    assert ok_row.verdict == "passed"
-    assert bad_row.verdict == "failed"
-    assert rb.verdict_exit_code("passed") == 0
-    assert rb.verdict_exit_code("failed") == 1
-
-
-def test_evaluate_absolute_p95() -> None:
-    """Fast endpoints pass under 100 ms p95 and fail at/above 100 ms or on error."""
-    ok = rb.evaluate_absolute_p95(
-        endpoint="/ready",
-        state="busy",
-        series=rb.SeriesSummary(samples_ms=[5.0, 10.0, 15.0]),
-    )
-    slow = rb.evaluate_absolute_p95(
-        endpoint="/ready",
-        state="busy",
-        series=rb.SeriesSummary(samples_ms=[50.0, 105.0]),
-    )
-    errored = rb.evaluate_absolute_p95(
-        endpoint="/ready",
-        state="busy",
-        series=rb.SeriesSummary(samples_ms=[5.0], failures=1),
-    )
-    assert ok.verdict == "passed"
-    assert slow.verdict == "failed"
-    assert errored.verdict == "failed"
 
 
 def test_largest_payloads_match_r24_and_r43_bounds() -> None:
@@ -170,55 +70,16 @@ def test_validate_worker_scores_rejects_bad_results() -> None:
         rb.validate_worker_scores([float("nan"), 0.1], 2)
 
 
-def test_evaluate_busy_stats_catches_failures_and_low_volume() -> None:
-    """Point 7: busy loop failures or fewer than 5 completed jobs fail the run."""
-    ok = rb.evaluate_busy_stats(rb.BusyStats(completed=5, failures=0))
-    too_few = rb.evaluate_busy_stats(rb.BusyStats(completed=4, failures=0))
-    had_err = rb.evaluate_busy_stats(
-        rb.BusyStats(completed=10, failures=1, errors=["HTTP 503"])
+def test_failed_calls_are_counted_and_shown() -> None:
+    """A series keeps its good samples beside its errors; an empty one has no figures."""
+    series = rb.SeriesSummary()
+    assert rb.format_row("/ready | off", series) == "| /ready | off | 0 | 0 | - | - |"
+    series.add(10.0, None)
+    series.add(20.0, None)
+    series.add(None, "HTTP 503")
+    assert rb.format_row("/ready | off", series) == (
+        "| /ready | off | 2 | 1 | 15.00 | 19.50 |"
     )
-    assert ok.verdict == "passed"
-    assert too_few.verdict == "failed"
-    assert had_err.verdict == "failed"
-    assert "HTTP 503" in had_err.note
-
-
-def test_markdown_tables_render_three_decimal_cpu() -> None:
-    """Worker table formats CPU s/job to 3 decimals and renders valid GFM."""
-    w_table = rb.format_worker_table(
-        [
-            rb.WorkerRow(
-                case="classify-4-small",
-                threads=2,
-                samples=5,
-                failures=0,
-                median_ms=12.3,
-                p95_ms=18.9,
-                cpu_sec_per_job=0.025,
-                peak_mem_mib=210.5,
-                mem_source="cgroup:memory.peak",
-                verdict="passed",
-            )
-        ]
-    )
-    assert "| classify-4-small | 2 | 5 | 12.3 | 18.9 | 0.025 | 210.5 |" in w_table
-
-    s_table = rb.format_service_table(
-        [
-            rb.ServiceRow(
-                endpoint="/ready",
-                state="unavailable",
-                metric="median",
-                value=2.21,
-                off_value=2.14,
-                diff_pct=3.3,
-                off_noise_pct=1.2,
-                tolerance="+/-5%",
-                verdict="passed",
-            )
-        ]
-    )
-    assert "| /ready | unavailable | median | 2.21 | 2.14 | +3.3% |" in s_table
 
 
 def test_interleaved_rotates_and_discards_warmup() -> None:
@@ -252,24 +113,6 @@ def test_interleaved_rotates_and_discards_warmup() -> None:
     assert res["busy"].samples_ms == [10.0, 10.0]
 
 
-def test_paired_within_round_removes_machine_drift() -> None:
-    """Paired within-round comparison removes shared host drift from noise."""
-    # Host drifts from 100 ms to 200 ms across rounds, but unavailable is always +2%
-    off = rb.SeriesSummary(samples_ms=[100.0, 125.0, 150.0, 175.0, 200.0])
-    unavail = rb.SeriesSummary(samples_ms=[102.0, 127.5, 153.0, 178.5, 204.0])
-    row = rb.evaluate_relative(
-        endpoint="/v1/epub",
-        state="unavailable",
-        metric="median",
-        series=unavail,
-        off_series=off,
-        tolerance_pct=5.0,
-        symmetric=True,
-    )
-    assert row.verdict == "passed"
-    assert row.diff_pct == pytest.approx(2.0)
-
-
 def test_parse_rfc3339_started_at() -> None:
     """Docker State.StartedAt nanosecond timestamps parse cleanly."""
     ts = rb._parse_rfc3339_ts("2026-12-30T00:36:43.123456789Z")  # noqa: SLF001
@@ -278,26 +121,86 @@ def test_parse_rfc3339_started_at() -> None:
     assert rb._parse_rfc3339_ts("0001-01-01T00:00:00Z") is None  # noqa: SLF001
 
 
-def test_local_mock_benchmark_runs_over_real_http() -> None:
-    """Point 8: local benchmark starts 3 uvicorn processes and runs over real HTTP."""
-    result = asyncio.run(
-        asyncio.wait_for(
-            rb.run_local_mock_benchmark(rounds=3, warmup=1, min_busy_jobs=5),
-            timeout=60.0,
-        )
-    )
-    assert result["mode"] == "service-http"
-    assert result["request_failures"] == 0
-    assert result["busy_recognition_completed"] >= 5
-    assert result["busy_recognition_failures"] == 0
-    checks = {
-        row["endpoint"]: row["verdict"]
-        for row in result["service_rows"]
-        if row["metric"] == "check"
+async def _wait_http_ready(url: str) -> None:
+    async with asyncio.timeout(30), rb.httpx.AsyncClient(trust_env=False) as client:
+        while True:
+            with contextlib.suppress(rb.httpx.HTTPError):
+                if (await client.get(f"{url}/ready", timeout=2)).status_code == 200:
+                    return
+            await asyncio.sleep(0.1)
+
+
+def _free_port() -> int:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        return server.getsockname()[1]
+
+
+@pytest.fixture
+def services() -> Iterator[dict[str, str]]:
+    """Serve main.py three times on loopback: worker off, mock and unreachable."""
+    ports = {state: _free_port() for state in rb.STATES}
+    settings = {
+        "off": {"RECOGNITION_BACKEND": "off"},
+        "busy": {"RECOGNITION_BACKEND": "mock"},
+        "unavailable": {
+            "RECOGNITION_BACKEND": "worker",
+            "RECOGNITION_ADDRESS": f"tcp:127.0.0.1:{_free_port()}",
+        },
     }
-    assert checks["busy load (/v1/recognize)"] == "passed"
-    assert checks["/ready idle (busy)"] == "passed"
-    assert "| /ready |" in result["table"]
-    assert "| /v1 (http) |" in result["table"]
-    assert "| /v1/relay |" in result["table"]
-    assert "| /ready idle (busy) |" in result["table"]
+    common = {**os.environ, "HOST": "127.0.0.1", "LOG_LEVEL": "WARNING"}
+    processes = [
+        subprocess.Popen(  # noqa: S603
+            [sys.executable, rb.__file__, "--serve"],
+            env={**common, "PORT": str(ports[state]), **settings[state]},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for state in rb.STATES
+    ]
+    try:
+        yield {state: f"http://127.0.0.1:{port}" for state, port in ports.items()}
+    finally:
+        for process in processes:
+            process.kill()
+        for process in processes:
+            process.wait(timeout=5)
+
+
+def test_service_measurement_over_real_http(
+    services: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The endpoints without a browser are measured in all three states."""
+
+    async def measure(fixture_url: str) -> tuple:
+        await asyncio.gather(*map(_wait_http_ready, services.values()))
+        calls = rb._endpoint_calls(fixture_url)  # noqa: SLF001
+        fast = {name: calls[name] for name in ("/ready", "/v1 (http)", "/v1/relay")}
+        return await rb.measure_service(urls=services, calls=fast, rounds=3, warmup=1)
+
+    with rb.LocalFixtureServer() as fixture:
+        results, busy = asyncio.run(
+            asyncio.wait_for(measure(fixture.base_url), timeout=50)
+        )
+    for by_state in results.values():
+        for series in by_state.values():
+            assert (series.count, series.errors) == (3, [])
+    assert busy.completed
+    assert not busy.errors
+    rb.print_service_table(results, busy)
+    table = capsys.readouterr().out
+    assert "| /v1/relay | unavailable | 3 | 0 |" in table
+    assert f"Recognition while busy: {busy.completed} jobs, 0 failed" in table
+
+
+@pytest.mark.parametrize("errors", [["HTTP 503"], []])
+def test_exit_status_tells_only_whether_a_request_failed(
+    errors: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Slow figures are no failure; a failed request is exit status 1."""
+
+    async def measured(*_args: object, **_kwargs: object) -> rb.SeriesSummary:
+        return rb.SeriesSummary([90_000.0], errors)
+
+    monkeypatch.setattr(rb, "measure_worker_case", measured)
+    assert rb.main(["--part", "worker"]) == len(errors)
+    assert f"| 1 | {len(errors)} | 90000.00 |" in capsys.readouterr().out
