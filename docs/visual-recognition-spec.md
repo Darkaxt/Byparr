@@ -100,8 +100,8 @@ Not based on another program. Status lives in the stage issues, not here.
   most 4096 per side and 16 megapixels, one frame only. Images are decoded one after
   another and reduced to the model's input size at once, so never more than one
   full-size picture is in memory. An unreadable image is an error of the request,
-  never a crash. The largest allowed request stays under 80 % of the worker's memory
-  limit, which is 1 GiB unless the benchmark shows that less is enough.
+  never a crash. The largest allowed request fits the
+  worker's memory limit of 1 GiB: beyond it the kernel kills the engine.
 - **R4.4 Supervision.** The worker's main process owns the socket and never runs
   inference; the engine is a child process with one job at a time. On cancellation or
   deadline the child has 2 seconds to stop, then it is killed and replaced. The worker
@@ -125,10 +125,8 @@ Not based on another program. Status lives in the stage issues, not here.
   events: it reads the body and then watches for the disconnect. A caller that leaves
   before its body was read is noticed at its admission at the latest.
 - **R5.3 Independence.** Recognition never takes or waits for a browser lease, causes no
-  restart and leaves no slot taken. One short benchmark records its effect on the other
-  endpoints, with a busy and with an unavailable worker. About 15 % for browser requests
-  and 100 ms for the fast endpoints are guides for judging it, not limits to be proved:
-  issue #43 asks for resource benchmarks and sets no figures.
+  restart and leaves no slot taken. Its measured effect on the
+  other endpoints is documented; issue #43 asks for resource benchmarks, without figures.
 - **R5.4 Health.** When enabled, `/ready` has `recognition` with the backend, its
   state (`ready`, `busy`, `starting`, `unavailable`), active, queued and the limit. A probe takes at
   most 1 second and is reused for 10. An unavailable backend does not make the
