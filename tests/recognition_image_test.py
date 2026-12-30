@@ -96,7 +96,7 @@ def test_compose_overlay_isolation_and_minimal_diff() -> None:
     assert worker["mem_limit"] == "1g"
     assert worker["memswap_limit"] == "1g"
     assert worker["pids_limit"] == EXPECTED_PIDS_LIMIT
-    assert worker["restart"] == "unless-stopped"
+    assert worker["restart"] == "no"  # exit 3, a wrong model, is final (R4.2)
     assert worker["stop_grace_period"] == "10s"
     assert worker["logging"]["driver"] == "json-file"
     assert "max-size" in worker["logging"]["options"]

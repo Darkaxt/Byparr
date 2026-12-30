@@ -11,7 +11,10 @@ services:
 
   byparr-recognition:
     image: ${RECOGNITION_IMAGE:?RECOGNITION_IMAGE must be set}
-    restart: unless-stopped
+    # A wrong model must stay stopped, and Docker cannot tell it from a crash. The
+    # supervisor inside replaces a dead engine by itself. After a reboot of the host
+    # the operator starts the worker again.
+    restart: "no"
     stop_grace_period: 10s
     network_mode: none
     read_only: true
