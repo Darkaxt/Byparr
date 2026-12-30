@@ -46,10 +46,10 @@ fixtures transport_modes_integration shutdown_integration &
 (run live live) &
 wait
 if [ "$1" = all ]; then
-  slow="script_integration javascript_interstitial_integration browser_integration redirect_integration challenge_classification_integration"
+  slow="script_integration assist_integration javascript_interstitial_integration challenge_report_integration browser_integration redirect_integration challenge_classification_integration"
   expected="$expected $slow"
-  fixtures script_integration &
-  fixtures javascript_interstitial_integration &
+  fixtures script_integration assist_integration &
+  fixtures javascript_interstitial_integration challenge_report_integration &
   fixtures browser_integration redirect_integration challenge_classification_integration &
   wait
 fi

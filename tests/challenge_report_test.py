@@ -6,11 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
-from enum import Enum, auto
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -18,7 +16,9 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from main import app
+from src import assist as assist_view
 from src import challenge, consts, endpoints
+from src.assist import AssistOutcome as Outcome
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.http_policy import Disposition
@@ -171,17 +171,9 @@ def report(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(endpoints, "CHALLENGE_REPORT", True)
 
 
-class Outcome(Enum):
-    """The interface's outcomes."""
-
-    CLEARED = auto()
-    DONE = auto()
-    EXPIRED = auto()
-
-
 @pytest.fixture
 def assist(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Stand in for the assist view: each session runs the next planned action."""
+    """Stand in for the person: each session runs the next planned action."""
     state = SimpleNamespace(allowed=True, actions=[], kinds=[], calls=[])
 
     async def operate(_page: object, *, cleared: Callable, **options: object):
@@ -192,11 +184,11 @@ def assist(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             assert await asyncio.wait_for(cleared(), 2)
         return outcome
 
-    module = ModuleType("src.assist")
-    module.AssistOutcome, module.operate = Outcome, operate
-    module.transport_allowed = lambda _request: state.allowed
-    monkeypatch.setitem(sys.modules, "src.assist", module)
-    monkeypatch.setattr(consts, "ASSIST_ORIGIN", "http://localhost", raising=False)
+    monkeypatch.setattr(assist_view, "operate", operate)
+    monkeypatch.setattr(
+        assist_view, "transport_allowed", lambda _request: state.allowed
+    )
+    monkeypatch.setattr(consts, "ASSIST_ORIGIN", "http://localhost")
     return state
 
 
@@ -587,5 +579,5 @@ def test_schema_has_the_key_only_with_assist(monkeypatch: pytest.MonkeyPatch):
     """The document of an installation without assist does not change."""
     assert "Challenge" not in app.openapi()["components"]["schemas"]
     assert "assistKey" not in LinkRequest.model_json_schema()["properties"]
-    monkeypatch.setattr(consts, "ASSIST_ORIGIN", "http://localhost", raising=False)
+    monkeypatch.setattr(consts, "ASSIST_ORIGIN", "http://localhost")
     assert "assistKey" in LinkRequest.model_json_schema()["properties"]

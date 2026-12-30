@@ -31,7 +31,7 @@ MAX_ASSIST_SECONDS = 600
 
 def assist_enabled() -> bool:
     """Tell whether a person may operate the page of a request."""
-    return getattr(consts, "ASSIST_ORIGIN", None) is not None
+    return consts.ASSIST_ORIGIN is not None
 
 
 def document_assist(schema: dict[str, Any]) -> None:
