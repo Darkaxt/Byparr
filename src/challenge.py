@@ -1,15 +1,17 @@
 import asyncio
 import time
 from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 
-from playwright.async_api import FloatRect, Page, Response
+from playwright.async_api import FloatRect, Locator, Page, Response
 from trafilatura import load_html
 
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.http_policy import browser_notice
-from src.utils import TimeoutTimer, logger, remaining_ms
+from src.models import Challenge
+from src.utils import TimeoutTimer, browser_work, logger, remaining_ms
 
 # Background scripts also occur on successfully loaded Cloudflare-protected pages.
 # Unknown challenge-platform scripts remain conservative interstitial indicators.
@@ -21,15 +23,25 @@ CF_INTERSTITIAL_INDICATORS_SELECTORS = [
 ]
 
 __all__ = [
+    "BROWSER_NOTICE",
     "CF_INTERSTITIAL_INDICATORS_SELECTORS",
+    "COOKIE_REDIRECT",
+    "INTERSTITIAL",
+    "VERIFICATION_PAGE",
     "answered_by_check",
     "challenge_present",
+    "check_is_gone",
+    "describe_check",
     "edgeone_verification_present",
+    "find_widget",
     "javascript_redirect_present",
+    "note_check",
+    "observe_check",
     "outlast_notice",
     "solve_challenge",
     "solve_edgeone",
     "unresolved",
+    "widget_shown",
 ]
 
 POLL_INTERVAL = 0.25
@@ -43,6 +55,7 @@ REDIRECT_MARKERS = ("__tst_status", "EO_Bot_Ssid", "setTimeout", "location")
 EDGEONE_TITLE = "Security Verification"
 EDGEONE_TEXT = "Protected by Tencent Cloud EdgeOne"
 BOX_READ_TIMEOUT = 1000
+CHECK_READ_SECONDS = 3
 CHECKBOX_INSET = 25
 TURNSTILE_INPUT = 'input[name="cf-turnstile-response"]'
 WIDGET_ANCESTOR_DEPTHS = (1, 2, 3, 4)
@@ -50,18 +63,79 @@ WIDGET_MIN_WIDTH = 40
 WIDGET_MIN_HEIGHT = 20
 WIDGET_MAX_HEIGHT = 120
 
+INTERSTITIAL = Challenge(kind="interstitial", state="unresolved")
+VERIFICATION_PAGE = Challenge(kind="verification_page", state="unresolved")
+COOKIE_REDIRECT = Challenge(kind="cookie_redirect", state="unresolved")
+BROWSER_NOTICE = Challenge(kind="browser_notice", state="unresolved")
+
+# Interactive widgets the service does not handle: how each shows on the page, and
+# the form field it fills once it is passed. Invisible variants and badges carry
+# their own marks, and a closed shadow root shows its host only.
+WIDGETS = {
+    "checkbox_widget": (
+        (
+            'iframe[src*="/recaptcha/"][src*="/anchor"]:not([src*="size=invisible"])',
+            '[name="g-recaptcha-response"]',
+        ),
+        (
+            (
+                'iframe[src*="hcaptcha"][src*="frame=checkbox"]'
+                ':not([src*="frame=checkbox-invisible"])'
+            ),
+            '[name="h-captcha-response"]',
+        ),
+        (f'div:has(> {TURNSTILE_INPUT}[id^="cf-chl-widget-"])', TURNSTILE_INPUT),
+    ),
+    "puzzle_widget": (
+        (
+            'iframe[src*="/recaptcha/"][src*="/bframe"]',
+            '[name="g-recaptcha-response"]',
+        ),
+        (
+            'iframe[src*="hcaptcha"][src*="frame=challenge"]',
+            '[name="h-captcha-response"]',
+        ),
+        ('iframe[src*="arkoselabs.com/"]', '[name="fc-token"]'),
+        ('iframe[src*="captcha-delivery.com/captcha/"]', None),
+    ),
+}
+
+
+def note_check(check: Challenge | None) -> None:
+    """Remember the check that is on the page, or that none is."""
+    if (work := browser_work.get()) is not None:
+        work.check = check
+
+
+async def observe_check(
+    probe: Callable[[Page], Awaitable[Challenge | None]], page: Page, limit: float
+) -> Challenge | None:
+    """Look at the page if the answer reports it; without an answer, what was seen counts."""
+    work = browser_work.get()
+    if work is None or not work.report:
+        return None
+    with suppress(PlaywrightError, TimeoutError):
+        async with asyncio.timeout(limit):
+            work.check = await probe(page)
+    return work.check
+
+
+async def _interstitial_shown(page: Page) -> bool:
+    """Look for the interstitial's own scripts."""
+    for selector in CF_INTERSTITIAL_INDICATORS_SELECTORS:
+        if await page.locator(selector).count():
+            return True
+    return False
+
 
 async def challenge_present(page: Page) -> bool:
     """Report whether the Cloudflare interstitial is up."""
     try:
-        for selector in CF_INTERSTITIAL_INDICATORS_SELECTORS:
-            if await page.locator(selector).count():
-                return True
+        return await _interstitial_shown(page)
     except PlaywrightError:
         # Navigation can destroy a context between observations; that is not
         # evidence that the challenge has cleared.
         return True
-    return False
 
 
 async def javascript_redirect_present(page: Page) -> bool:
@@ -143,6 +217,7 @@ async def outlast_notice(page: Page, html: str, limit: float) -> bool:
     """
     if not unresolved(html):
         return False
+    note_check(BROWSER_NOTICE)
     logger.info("Browser check or reload; waiting for the page")
     with suppress(TimeoutError):
         async with asyncio.timeout(min(limit, NOTICE_SECONDS)):
@@ -150,6 +225,7 @@ async def outlast_notice(page: Page, html: str, limit: float) -> bool:
                 await sleep(POLL_INTERVAL)
                 with suppress(PlaywrightError):  # the reload is under way
                     if not unresolved(await page.content()):
+                        note_check(None)
                         return True
     return False
 
@@ -184,6 +260,75 @@ async def solve_edgeone(
             if not task.done():
                 task.cancel()
         await asyncio.gather(click, navigation, return_exceptions=True)
+
+
+async def _really_shown(matches: Locator) -> bool:
+    """Tell whether one of them is visible, of a real size and within reach."""
+    if not await matches.count():
+        return False
+    for match in await matches.filter(visible=True).all():
+        box = await match.bounding_box(timeout=BOX_READ_TIMEOUT)
+        if (
+            box
+            and box["width"] > WIDGET_MIN_WIDTH
+            and box["height"] > WIDGET_MIN_HEIGHT
+            and box["x"] + box["width"] > 0
+            and box["y"] + box["height"] > 0
+        ):
+            return True
+    return False
+
+
+async def widget_shown(page: Page) -> bool:
+    """Tell whether a widget is on the page, passed or not."""
+    for variants in WIDGETS.values():
+        for selector, _ in variants:
+            if await _really_shown(page.locator(selector)):
+                return True
+    return False
+
+
+async def _passed(page: Page, field: str | None) -> bool:
+    """Tell whether a widget has filled in its response."""
+    if field is None or not await page.locator(field).count():
+        return False
+    return bool(await page.locator(field).first.input_value(timeout=TOKEN_READ_TIMEOUT))
+
+
+async def find_widget(page: Page) -> Challenge | None:
+    """Name a widget that still waits for a person."""
+    for kind, variants in WIDGETS.items():
+        for selector, field in variants:
+            if await _really_shown(page.locator(selector)) and not await _passed(
+                page, field
+            ):
+                return Challenge(kind=kind, state="unsupported")
+    return None
+
+
+async def describe_check(page: Page) -> Challenge | None:
+    """Name the check on a page that a script has operated."""
+    if await _interstitial_shown(page):
+        return INTERSTITIAL
+    if await edgeone_verification_present(page):
+        return VERIFICATION_PAGE
+    if await javascript_redirect_present(page):
+        return COOKIE_REDIRECT
+    if browser_notice(await page.content()):
+        return BROWSER_NOTICE
+    return await find_widget(page)
+
+
+async def check_is_gone(page: Page, present: Callable[[Page], Awaitable[bool]]) -> bool:
+    """Look twice, as nothing is there for a moment between two documents."""
+    try:
+        async with asyncio.timeout(CHECK_READ_SECONDS):
+            if await present(page):
+                return False
+            await sleep(POLL_INTERVAL)
+            return not await present(page)
+    except TimeoutError:
+        return False
 
 
 async def widget_box(page: Page) -> FloatRect | None:

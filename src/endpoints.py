@@ -3,33 +3,45 @@ import contextlib
 import time
 import warnings
 from collections.abc import Awaitable, Callable
+from functools import partial
 from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
-from playwright.async_api import Frame, Response, Route
+from playwright.async_api import Frame, Page, Response, Route
 from starlette.responses import JSONResponse
 
 from src.admission import run_until_disconnect, wait_for_disconnect
 from src.challenge import (
+    COOKIE_REDIRECT,
+    INTERSTITIAL,
+    VERIFICATION_PAGE,
     answered_by_check,
     challenge_present,
+    check_is_gone,
+    describe_check,
     edgeone_verification_present,
+    find_widget,
     javascript_redirect_present,
+    note_check,
+    observe_check,
     outlast_notice,
     solve_challenge,
     solve_edgeone,
+    widget_shown,
 )
-from src.consts import VERSION
+from src.consts import CHALLENGE_REPORT, VERSION
 from src.content import build_response_content
 from src.engine import Error as PlaywrightError
 from src.engine import TimeoutError as PlaywrightTimeoutError
 from src.epub import deliver
+from src.errors import with_challenge
 from src.http_policy import Deadline, Disposition, HTTPPolicyError
 from src.http_transport import execute_http, http_admission
 from src.models import (
+    Challenge,
     HealthcheckResponse,
     LinkRequest,
     LinkResponse,
@@ -59,6 +71,10 @@ FINISH_SECONDS = 30
 # For the browser to report a navigation that broke a page call.
 COMMIT_SECONDS = 2
 REPORT_SECONDS = 0.25
+# To look for a widget on the settled page.
+OBSERVE_SECONDS = 2
+# A person must not wait for a page that never stops loading.
+ASSIST_IDLE_SECONDS = 15
 
 router = APIRouter()
 router.post("/v1/epub")(deliver)
@@ -143,6 +159,8 @@ async def dispatch_item(
     request: LinkRequest, browser: BrowserFactoryDep, http_request: Request = None
 ) -> LinkResponse:
     """Select the requested transport before acquiring a browser lease."""
+    if request.assist_key is not None:
+        _require_assist_transport(http_request)
     if request.transport == "browser" or (
         request.transport == "auto"
         and (request.cmd != "request.get" or request.has_scripts)
@@ -162,6 +180,7 @@ async def dispatch_item(
         headers.get("x-proxy-username"),
         headers.get("x-proxy-password"),
     )
+    work = BrowserWork()
     try:
         deadline = Deadline(request.max_timeout)
         result = await run_until_disconnect(
@@ -182,14 +201,25 @@ async def dispatch_item(
         # this one deadline; legacy browser-only queue timing is unchanged.
         async with asyncio.timeout(deadline.require()):
             response = await run_until_disconnect(
-                _browse(request, browser, http_request, timer=deadline), http_request
+                _browse(request, browser, http_request, timer=deadline, work=work),
+                http_request,
             )
             response.start_timestamp = result.response.start_timestamp
             return response
     except HTTPPolicyError as error:
         raise HTTPException(error.status_code, str(error)) from None
     except TimeoutError:
-        raise HTTPException(408, "HTTP-first operation exceeded maxTimeout") from None
+        error = HTTPException(408, "HTTP-first operation exceeded maxTimeout")
+        raise with_challenge(error, work) from None
+
+
+def _require_assist_transport(http_request: Request | None) -> None:
+    """Refuse a key that did not come the way the assist view is used."""
+    # Loaded only for a request with a key, which needs assist to be on.
+    from src.assist import transport_allowed  # noqa: PLC0415
+
+    if http_request is None or not transport_allowed(http_request):
+        raise HTTPException(422, "assistKey is accepted only at ASSIST_ORIGIN")
 
 
 async def _browse(
@@ -198,19 +228,27 @@ async def _browse(
     http_request: Request | None,
     *,
     timer: Deadline | None = None,
+    work: BrowserWork | None = None,
 ) -> LinkResponse:
     """Run one request in its own browser and count it for its site."""
-    work, finished = BrowserWork(), None
+    work, finished = work or BrowserWork(), None
+    work.report = CHALLENGE_REPORT or request.assist_key is not None
+    if http_request is not None:
+        work.request_id = getattr(http_request.state, "byparr_request_id", None)
     token = browser_work.set(work)
     try:
         async with browser() as dep:
             response = await read_item(request, dep, http_request, timer=timer)
         # A deadline while closing still fails the request.
         finished = response
-        return response
+        if work.report and work.check:
+            response.challenge = work.check
+    except HTTPException as error:
+        raise with_challenge(error, work) from error.__cause__
     finally:
         browser_work.reset(token)
         usage.record(request, finished, work)
+    return response
 
 
 async def read_item(
@@ -380,6 +418,10 @@ async def _read_scripted_item(
             dep.page, request, target, challenge_detected=challenged, page_html=html
         )
         result = await session.run()
+        # The script had the page: only what it left there counts.
+        await observe_check(
+            describe_check, dep.page, _observation_seconds(request, timer)
+        )
         cookie_urls = [
             page_url,
             *(record["url"] for record in result.captures.values()),
@@ -444,6 +486,7 @@ async def _submit_navigation(
             url=request.preflight_url,
             max_timeout=request.max_timeout,
             block_media=request.block_media,
+            assist_key=request.assist_key,
         )
         await setup_routes(preflight, dep)
         await _navigate_and_solve(dep, preflight, timer)
@@ -516,6 +559,7 @@ async def _navigate_and_solve(
     timer: TimeoutTimer,
 ) -> tuple[bool, str | None, object]:
     """Return the completed document, following recognized challenge transitions."""
+    note_check(None)
     page_request = await dep.page.goto(
         request.url,
         timeout=remaining_ms(timer),
@@ -523,6 +567,7 @@ async def _navigate_and_solve(
     )
     challenged = False
     edgeone_attempted = False
+    handed_over = False  # this document's widget, to a person
     committed = asyncio.Event()
 
     def document_committed(frame: Frame) -> None:
@@ -533,36 +578,132 @@ async def _navigate_and_solve(
     dep.page.on("framenavigated", document_committed)
     try:
         while True:
+            if committed.is_set():
+                note_check(None)
+                challenged |= handed_over
+                handed_over = False
             committed.clear()
             try:
                 if await edgeone_verification_present(dep.page):
-                    if edgeone_attempted:
-                        raise HTTPException(
-                            408,
-                            "EdgeOne challenge unresolved after one verification attempt",
-                        )
-                    edgeone_attempted = True
+                    repeated, edgeone_attempted = edgeone_attempted, True
                     challenged = True
-                    await solve_edgeone(dep.page, timer, committed)
+                    await _pass_verification(
+                        dep.page, request, timer, committed, repeated=repeated
+                    )
                     continue
                 detected, page_html = await _settle_document(
                     dep, request, timer, committed
                 )
             except PlaywrightError:
-                # A page call can break just before its reload is reported.
-                # Without one, leave time to report the error itself.
-                grace = min(timer.remaining() - REPORT_SECONDS, COMMIT_SECONDS)
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(grace):
-                        await committed.wait()
-                if not committed.is_set():
+                if not await _document_follows(committed, timer):
                     raise
                 continue
             challenged |= detected
-            if page_html is not None:
-                return challenged, page_html, page_request
+            widget = (
+                None
+                if page_html is None
+                else await _observe_widget(dep.page, request, timer)
+            )
+            if page_html is None or committed.is_set():
+                continue
+            if widget and request.assist_key is not None and not handed_over:
+                handed_over = True
+                await _operate(dep.page, request, widget, widget_shown, timer)
+                continue
+            challenged |= handed_over and widget is None
+            return challenged, page_html, page_request
     finally:
         dep.page.remove_listener("framenavigated", document_committed)
+
+
+async def _document_follows(committed: asyncio.Event, timer: TimeoutTimer) -> bool:
+    """
+    Tell whether a reload broke a page call, which can come just before its report.
+
+    Without one, leave time to report the error itself.
+    """
+    grace = min(timer.remaining() - REPORT_SECONDS, COMMIT_SECONDS)
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(grace):
+            await committed.wait()
+    return committed.is_set()
+
+
+async def _pass_verification(
+    page: Page,
+    request: LinkRequest,
+    timer: TimeoutTimer,
+    committed: asyncio.Event,
+    *,
+    repeated: bool,
+) -> None:
+    """Activate the control once; a person may try as often as time permits."""
+    note_check(VERIFICATION_PAGE)
+    if request.assist_key is not None:
+        await _pass_by_hand(
+            page, request, VERIFICATION_PAGE, edgeone_verification_present, timer
+        )
+    elif repeated:
+        raise HTTPException(
+            408, "EdgeOne challenge unresolved after one verification attempt"
+        )
+    else:
+        await solve_edgeone(page, timer, committed)
+
+
+def _observation_seconds(request: LinkRequest, timer: TimeoutTimer | Deadline) -> float:
+    """Look briefly, and never past a deadline that would discard the answer."""
+    if request.has_scripts or request.transport == "auto":
+        return min(OBSERVE_SECONDS, timer.remaining() - REPORT_SECONDS)
+    return OBSERVE_SECONDS  # within FINISH_SECONDS
+
+
+async def _observe_widget(
+    page: Page, request: LinkRequest, timer: TimeoutTimer | Deadline
+) -> Challenge | None:
+    """Find a widget on the settled page, unless a script operates it next."""
+    work = browser_work.get()
+    if request.has_scripts or (
+        work is not None and work.check and work.check.state == "unresolved"
+    ):
+        return None
+    return await observe_check(find_widget, page, _observation_seconds(request, timer))
+
+
+async def _operate(
+    page: Page,
+    request: LinkRequest,
+    check: Challenge,
+    present: Callable[[Page], Awaitable[bool]],
+    timer: TimeoutTimer,
+) -> bool:
+    """Let a person operate the page; tell whether the check went meanwhile."""
+    from src.assist import AssistOutcome, operate  # noqa: PLC0415
+
+    outcome = await operate(
+        page,
+        request_id=browser_work.get().request_id,
+        key=request.assist_key.get_secret_value(),
+        kind=check.kind,
+        cleared=partial(check_is_gone, page, present),
+        timer=timer,
+    )
+    return outcome is AssistOutcome.CLEARED
+
+
+async def _pass_by_hand(
+    page: Page,
+    request: LinkRequest,
+    check: Challenge,
+    present: Callable[[Page], Awaitable[bool]],
+    timer: TimeoutTimer,
+) -> None:
+    """Have a person pass a known check, and believe the page only."""
+    if not await _operate(page, request, check, present, timer) and not (
+        await check_is_gone(page, present)
+    ):
+        raise HTTPException(408, "The check is still on the page")
+    note_check(None)
 
 
 async def _settle_document(
@@ -576,6 +717,7 @@ async def _settle_document(
         state="domcontentloaded", timeout=remaining_ms(timer)
     )
     if await javascript_redirect_present(dep.page):
+        note_check(COOKIE_REDIRECT)
         logger.info("JavaScript cookie interstitial; awaiting its navigation")
         await asyncio.wait_for(committed.wait(), timeout=timer.remaining())
         return True, None
@@ -583,9 +725,16 @@ async def _settle_document(
     if challenged:
         if (work := browser_work.get()) is not None:
             work.challenged = True
-        await solve_challenge(dep.page, timer)
+        note_check(INTERSTITIAL)
+        if request.assist_key is None:
+            await solve_challenge(dep.page, timer)
+            note_check(None)
+        else:
+            await _pass_by_hand(
+                dep.page, request, INTERSTITIAL, challenge_present, timer
+            )
     if not request.has_scripts:
-        await _wait_for_networkidle(dep, timer)
+        await _wait_for_networkidle(dep, request, timer)
     if (
         committed.is_set()
         or await javascript_redirect_present(dep.page)
@@ -599,10 +748,15 @@ async def _settle_document(
     return challenged, None if committed.is_set() else page_html
 
 
-async def _wait_for_networkidle(dep: BrowserDepClass, timer: TimeoutTimer) -> None:
+async def _wait_for_networkidle(
+    dep: BrowserDepClass, request: LinkRequest, timer: TimeoutTimer
+) -> None:
     """Wait for network idle, tolerating post-DOM-load stalls."""
+    limit = remaining_ms(timer)
+    if request.assist_key is not None:
+        limit = min(limit, ASSIST_IDLE_SECONDS * 1000)
     try:
-        await dep.page.wait_for_load_state("networkidle", timeout=remaining_ms(timer))
+        await dep.page.wait_for_load_state("networkidle", timeout=limit)
     except PlaywrightTimeoutError:
         logger.info(
             "networkidle timed out after domcontentloaded; continuing with loaded page"

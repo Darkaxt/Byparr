@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     recognition_address: str = "unix:/run/byparr-recognition/worker.sock"
     recognition_mock: str | None = None
 
+    challenge_report: bool = False
     assist_origin: str | None = None
 
     @field_validator("assist_origin")
@@ -100,4 +101,5 @@ RECOGNITION_QUEUE = settings.recognition_queue
 RECOGNITION_ADDRESS = settings.recognition_address
 RECOGNITION_MOCK = settings.recognition_mock
 
+CHALLENGE_REPORT = settings.challenge_report
 ASSIST_ORIGIN = settings.assist_origin

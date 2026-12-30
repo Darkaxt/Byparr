@@ -7,13 +7,31 @@ Either can hold credentials or one-time links.
 
 import logging
 import traceback
+from dataclasses import asdict
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.responses import JSONResponse
 
 from src.engine import Error as PlaywrightError
-from src.utils import logger
+from src.models import Challenge
+from src.utils import BrowserWork, logger
+
+
+class ChallengeRemains(HTTPException):
+    """A failure of a request whose page still showed a check."""
+
+    def __init__(self, error: HTTPException, challenge: Challenge):
+        """Keep the status and detail of the failure itself."""
+        super().__init__(error.status_code, error.detail, error.headers)
+        self.challenge = challenge
+
+
+def with_challenge(error: HTTPException, work: BrowserWork) -> HTTPException:
+    """Name the check that is left, for a request that reports it."""
+    if work.report and work.check and error.status_code in {408, 502}:
+        return ChallengeRemains(error, work.check)
+    return error
 
 
 def describe(error: BaseException) -> str:
@@ -37,6 +55,15 @@ async def browser_failure(_request: Request, error: Exception) -> JSONResponse:
     return JSONResponse({"detail": "Browser operation failed"}, status_code=502)
 
 
+async def challenge_remains(_request: Request, error: Exception) -> JSONResponse:
+    """Answer like any other failure, with the check beside the detail."""
+    return JSONResponse(
+        {"detail": error.detail, "challenge": asdict(error.challenge)},
+        status_code=error.status_code,
+        headers=error.headers,
+    )
+
+
 def without_query(record: logging.LogRecord) -> bool:
     """Keep the access log's path only; no endpoint has a query of its own."""
     client, method, path, *rest = record.args
@@ -49,3 +76,4 @@ def install(app: FastAPI) -> None:
     logging.getLogger("uvicorn.access").addFilter(without_query)
     app.add_exception_handler(RequestValidationError, invalid_request)
     app.add_exception_handler(PlaywrightError, browser_failure)
+    app.add_exception_handler(ChallengeRemains, challenge_remains)

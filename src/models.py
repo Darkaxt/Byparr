@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import dataclass
 from http.client import INTERNAL_SERVER_ERROR
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -12,6 +13,7 @@ from playwright.sync_api import Cookie
 from pydantic import (
     BaseModel,
     Field,
+    SecretStr,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
@@ -24,6 +26,18 @@ from src import consts
 MS_PER_SECOND = 1000
 MAX_HEADER_BYTES = 16384
 MAX_SCRIPT_BYTES = 65536
+MAX_ASSIST_SECONDS = 600
+
+
+def assist_enabled() -> bool:
+    """Tell whether a person may operate the page of a request."""
+    return getattr(consts, "ASSIST_ORIGIN", None) is not None
+
+
+def document_assist(schema: dict[str, Any]) -> None:
+    """Describe assistKey only where it is accepted."""
+    if not assist_enabled():
+        schema["properties"].pop("assistKey", None)
 
 
 def check_header(name: str, value: str) -> None:
@@ -36,7 +50,11 @@ def check_header(name: str, value: str) -> None:
 
 
 class LinkRequest(BaseModel):
-    model_config = {"populate_by_name": True}
+    model_config = {
+        "populate_by_name": True,
+        "hide_input_in_errors": True,
+        "json_schema_extra": document_assist,
+    }
     request_id: UUID | None = Field(default=None, alias="requestId")
 
     cmd: Literal["request.get", "request.post"] = Field(
@@ -59,6 +77,15 @@ class LinkRequest(BaseModel):
     )
     script: str | None = Field(default=None, max_length=MAX_SCRIPT_BYTES)
     script_args: Any = Field(default=None, alias="scriptArgs")
+    assist_key: SecretStr | None = Field(
+        default=None,
+        alias="assistKey",
+        description=(
+            "Lets the holder of this random value, 22 to 128 characters of A-Z a-z "
+            "0-9 _ -, operate the page at a check. Browser transport only, without "
+            "scripts, with a maxTimeout of at most 600 seconds."
+        ),
+    )
 
     @property
     def has_scripts(self) -> bool:
@@ -100,6 +127,33 @@ class LinkRequest(BaseModel):
             raise ValueError(message)
         if self.transport != "browser" and self.max_timeout <= 0:
             message = "Optional transports require positive maxTimeout"
+            raise ValueError(message)
+        return self
+
+    @field_validator("assist_key")
+    @classmethod
+    def validate_assist_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Refuse what cannot hold 128 random bits or travel in a header."""
+        if value is not None and not re.fullmatch(
+            r"[A-Za-z0-9_-]{22,128}", value.get_secret_value()
+        ):
+            message = "assistKey needs 22 to 128 characters of A-Z a-z 0-9 _ -"
+            raise ValueError(message)
+        return value
+
+    @model_validator(mode="after")
+    def validate_assist(self) -> LinkRequest:
+        """Only a browser page without a script of its own can be handed over."""
+        if self.assist_key is None:
+            return self
+        if not assist_enabled():
+            message = "assistKey requires ASSIST_ORIGIN"
+            raise ValueError(message)
+        if self.transport != "browser" or self.has_scripts:
+            message = "assistKey requires browser transport without scripts"
+            raise ValueError(message)
+        if not 1 <= self.max_timeout <= MAX_ASSIST_SECONDS:
+            message = "assistKey requires maxTimeout from 1 to 600 seconds"
             raise ValueError(message)
         return self
 
@@ -212,6 +266,18 @@ class ScriptResult(BaseModel):
     terminal_capture: str | None = Field(default=None, alias="terminalCapture")
 
 
+@dataclass(frozen=True)
+class Challenge:
+    """
+    A check that is on the page; neutral about whose it is.
+
+    FastAPI documents every nested pydantic model, even where it is never used.
+    """
+
+    kind: str
+    state: Literal["unresolved", "unsupported"]
+
+
 class LinkResponse(BaseModel):
     model_config = {"alias_generator": to_camel, "populate_by_name": True}
     status: str = "ok"
@@ -222,12 +288,13 @@ class LinkResponse(BaseModel):
     version: str = consts.VERSION
     script_result: ScriptResult | None = Field(default=None, alias="scriptResult")
     request_id: UUID | None = Field(default=None, alias="requestId")
+    challenge: Challenge | None = None
 
     @model_serializer(mode="wrap")
-    def serialize_optional_script_result(
+    def serialize_optional_fields(
         self, handler: SerializerFunctionWrapHandler
     ) -> dict[str, Any]:
-        """Omit absent scripting while preserving explicit null script values."""
+        """Omit what is absent while preserving explicit null script values."""
         value = handler(self)
         if self.script_result is None:
             value.pop("scriptResult", None)
@@ -235,6 +302,8 @@ class LinkResponse(BaseModel):
         if self.request_id is None:
             value.pop("requestId", None)
             value.pop("request_id", None)
+        if self.challenge is None:
+            value.pop("challenge", None)
         return value
 
     @classmethod

@@ -4,13 +4,20 @@ from http import HTTPStatus
 from fastapi import HTTPException
 from playwright.async_api import Page, Response
 
-from src.challenge import unresolved
+from src.challenge import BROWSER_NOTICE, note_check, unresolved
 from src.engine import Error as PlaywrightError
 from src.http_policy import is_pdf
 from src.models import LinkRequest
 from src.utils import logger
 
 MAX_PDF_BYTES = 64 * 1024 * 1024
+
+
+def refuse_unresolved(html: str) -> None:
+    """Never pass a page's own browser check off as the page."""
+    if unresolved(html):
+        note_check(BROWSER_NOTICE)
+        raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unresolved browser check")
 
 
 async def build_response_content(
@@ -28,8 +35,8 @@ async def build_response_content(
         else "text/html"
     )
     mime = content_type.split(";", 1)[0].strip().lower()
-    if mime == "text/html" and page_html is not None and unresolved(page_html):
-        raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unresolved browser check")
+    if mime == "text/html" and page_html is not None:
+        refuse_unresolved(page_html)
     if request.return_only_cookies:
         return "text/html", ""
 
@@ -58,8 +65,8 @@ async def build_response_content(
         if page_html is not None and not challenge_detected
         else await page.content()
     )
-    if mime == "text/html" and unresolved(response_content):
-        raise HTTPException(HTTPStatus.BAD_GATEWAY, "Unresolved browser check")
+    if mime == "text/html":
+        refuse_unresolved(response_content)
     return content_type, response_content
 
 

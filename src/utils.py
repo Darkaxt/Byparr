@@ -24,6 +24,7 @@ from src.consts import (
     BROWSER_QUEUE_LIMIT,
     LOG_LEVEL,
 )
+from src.models import Challenge
 from src.proxy import select_proxy
 
 solver_logger = logging.getLogger("playwright_captcha")
@@ -86,10 +87,13 @@ def remaining_ms(timer: TimeoutTimer) -> float:
 
 @dataclass
 class BrowserWork:
-    """What one request's browser lease did, for the usage counters."""
+    """What one request's browser lease did, for the usage counters and its answer."""
 
     admitted: float | None = None
     challenged: bool = False
+    report: bool = False  # say in the answer that a check is still there
+    request_id: str | None = None
+    check: Challenge | None = None  # last seen, as a deadline leaves no time to look
 
 
 # Owned by the request, so a browser that never opens a page is timed too.
