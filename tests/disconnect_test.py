@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
+from main import app, init
+from src import epub
 from src.admission import BrowserAdmission, uninterrupted_exit
 from src.endpoints import dispatch_item
 from src.models import LinkRequest
 from src.utils import BrowserDepClass, get_browser_factory
+
+ORIGIN = "https://catalogue.invalid"
+EDITION = ORIGIN + "/book/edition/title.html"
 
 
 def _ok_response() -> SimpleNamespace:
@@ -323,3 +330,131 @@ async def test_disconnect_while_queued_does_not_block_successor() -> None:
         assert (await asyncio.wait_for(t_active, timeout=2.0)).solution.cookies == []
         assert (await asyncio.wait_for(t_next, timeout=2.0)).solution.cookies == []
         assert ran == ["https://example.com/active", "https://example.com/next"]
+
+
+class _Caller:
+    """One raw ASGI request to the whole application, with a caller that can leave."""
+
+    def __init__(self, path: str) -> None:
+        self.left = asyncio.Event()
+        self.status = 0
+        self._path = path
+        body = b"" if path == "/health" else json.dumps({"url": EDITION}).encode()
+        self._messages = [{"type": "http.request", "body": body}]
+
+    async def _receive(self) -> dict[str, object]:
+        if self._messages:
+            return self._messages.pop()
+        await self.left.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(self, message: dict[str, object]) -> None:
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+
+    async def run(self) -> int:
+        scope = {
+            "type": "http",
+            "method": "GET" if self._path == "/health" else "POST",
+            "path": self._path,
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+        }
+        await app(scope, self._receive, self._send)
+        return self.status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["launch", "work"])
+@pytest.mark.parametrize("path", ["/health", "/v1/epub"])
+async def test_health_and_epub_end_with_their_caller(
+    path: str, moment: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller that leaves starts no page work and frees the browser after teardown."""
+    monkeypatch.setenv("BYPARR_EPUB_ORIGIN", ORIGIN)
+    admission = BrowserAdmission(limit=4)
+    events: list[str] = []
+    reached = asyncio.Event()
+    first, second = _Caller(path), _Caller(path)
+
+    async def step(name: str) -> None:
+        """Record a step; the first caller leaves in the middle of one of them."""
+        turn = 1 + events.count("closed 1")
+        events.append(f"{name} {turn}")
+        if turn == 1 and name == moment:
+            reached.set()
+            await asyncio.wait_for(first.left.wait(), timeout=2.0)
+            await asyncio.sleep(0.1)
+            events.append(f"{name} 1 finished")
+
+    class FakeBrowser:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> MagicMock:
+            await step("launch")
+            context = MagicMock(new_page=AsyncMock(), close=AsyncMock())
+            return MagicMock(new_context=AsyncMock(return_value=context))
+
+        async def __aexit__(self, *_exc: object) -> None:
+            await step("closed")
+
+    async def page(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        await step("work")
+        return SimpleNamespace(solution=SimpleNamespace(status=200, user_agent="UA"))
+
+    async def transfer(_page: object, _edition: object, root: Path) -> int:
+        await step("work")
+        return (root / "payload").write_bytes(b"book")
+
+    with (
+        patch("src.utils.browser_admission", admission),
+        patch("src.utils.InvisiblePlaywright", FakeBrowser),
+        patch("src.endpoints.read_item", page),
+        patch("src.epub._transfer", transfer),
+    ):
+        leaving = asyncio.create_task(first.run())
+        await asyncio.wait_for(reached.wait(), timeout=2.0)
+        waiting = asyncio.create_task(second.run())
+        async with asyncio.timeout(2.0):
+            while not admission.waiters:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        # Only the browser's owner may use scratch, not a request in the queue.
+        assert len(epub._STAGED) == (path == "/v1/epub" and moment == "work")  # noqa: SLF001
+        first.left.set()
+        statuses = await asyncio.wait_for(
+            asyncio.gather(leaving, waiting), timeout=5.0
+        )
+
+    # A browser start is finished before its teardown; page work is not.
+    started = ["launch 1", f"{moment} 1" if moment == "work" else "launch 1 finished"]
+    assert events == [*started, "closed 1", "launch 2", "work 2", "closed 2"]
+    assert statuses == [499, 200]
+    assert not epub._STAGED  # noqa: SLF001
+    assert not admission.status()["active"]
+
+
+@pytest.mark.asyncio
+async def test_initialization_checks_health_without_a_caller() -> None:
+    """The --init run has no request to watch and still closes its browser."""
+    closed = asyncio.Event()
+
+    class FakeBrowser:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> MagicMock:
+            context = MagicMock(new_page=AsyncMock(), close=AsyncMock())
+            return MagicMock(new_context=AsyncMock(return_value=context))
+
+        async def __aexit__(self, *_exc: object) -> None:
+            closed.set()
+
+    answer = SimpleNamespace(solution=SimpleNamespace(status=200, user_agent="UA"))
+    with (
+        patch("src.utils.InvisiblePlaywright", FakeBrowser),
+        patch("src.endpoints.read_item", AsyncMock(return_value=answer)) as read,
+    ):
+        await asyncio.wait_for(init(), timeout=5.0)
+    read.assert_awaited_once()
+    assert closed.is_set()

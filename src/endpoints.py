@@ -46,7 +46,6 @@ from src.utils import (
     TimeoutTimer,
     browser_admission,
     browser_work,
-    get_browser,
     get_browser_factory,
     logger,
     remaining_ms,
@@ -75,7 +74,6 @@ def set_recognition_probe(
     _recognition_probe = probe
 
 
-BrowserDep = Annotated[BrowserDepClass, Depends(get_browser, scope="function")]
 BrowserFactoryDep = Annotated[BrowserFactory, Depends(get_browser_factory)]
 
 
@@ -120,12 +118,16 @@ def read_root():
 
 
 @router.get("/health")
-async def health_check(sb: BrowserDep):
+async def health_check(browser: BrowserFactoryDep, http_request: Request = None):
     """Health check endpoint."""
-    health_check_request = await read_item(
-        LinkRequest.model_construct(url="https://google.com"),
-        sb,
-    )
+
+    async def check() -> LinkResponse:
+        async with browser() as dep:
+            return await read_item(
+                LinkRequest.model_construct(url="https://google.com"), dep
+            )
+
+    health_check_request = await run_until_disconnect(check(), http_request)
 
     if health_check_request.solution.status != HTTPStatus.OK:
         raise HTTPException(
@@ -466,7 +468,7 @@ async def _submit_navigation(
     return result
 
 
-async def setup_routes(request: LinkRequest, dep: BrowserDep) -> None:
+async def setup_routes(request: LinkRequest, dep: BrowserDepClass) -> None:
     """Override only the next main-frame navigation; keep challenge traffic intact."""
     if not (request.block_media or request.cmd == "request.post" or request.headers):
         return
@@ -509,7 +511,7 @@ async def setup_routes(request: LinkRequest, dep: BrowserDep) -> None:
 
 
 async def _navigate_and_solve(
-    dep: BrowserDep,
+    dep: BrowserDepClass,
     request: LinkRequest,
     timer: TimeoutTimer,
 ) -> tuple[bool, str | None, object]:
@@ -564,7 +566,7 @@ async def _navigate_and_solve(
 
 
 async def _settle_document(
-    dep: BrowserDep,
+    dep: BrowserDepClass,
     request: LinkRequest,
     timer: TimeoutTimer,
     committed: asyncio.Event,
@@ -597,7 +599,7 @@ async def _settle_document(
     return challenged, None if committed.is_set() else page_html
 
 
-async def _wait_for_networkidle(dep: BrowserDep, timer: TimeoutTimer) -> None:
+async def _wait_for_networkidle(dep: BrowserDepClass, timer: TimeoutTimer) -> None:
     """Wait for network idle, tolerating post-DOM-load stalls."""
     try:
         await dep.page.wait_for_load_state("networkidle", timeout=remaining_ms(timer))

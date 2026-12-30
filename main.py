@@ -33,7 +33,7 @@ from src.middlewares import LimitBody, LogRequest
 from src.owui import router as owui_router
 from src.relay import clearances, relay_admission
 from src.relay import router as relay_router
-from src.utils import browser_admission, get_browser, logger
+from src.utils import browser_admission, get_browser_factory, logger
 
 LOG_LEVEL_NAME = logging.getLevelName(LOG_LEVEL).lower()
 
@@ -148,8 +148,7 @@ if RECOGNITION_BACKEND != "off":
 
 async def init():
     """Initialize the application."""
-    async for browser in get_browser():
-        await health_check(browser)
+    await health_check(await get_browser_factory())
 
 
 def run_server() -> None:

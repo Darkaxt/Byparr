@@ -5,8 +5,8 @@ import base64
 import os
 import re
 import struct
-from collections.abc import AsyncIterator
-from contextlib import ExitStack
+from collections.abc import AsyncIterator, Iterator
+from contextlib import ExitStack, contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,8 +19,8 @@ from playwright.async_api import Page, Route
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import StreamingResponse
 
-from src.admission import wait_for_disconnect
-from src.utils import BrowserDepClass, browser_admission, get_browser
+from src.admission import run_until_disconnect
+from src.utils import BrowserFactory, browser_admission, get_browser_factory
 
 LIMIT = 32 << 20
 CHUNK = 48 << 10
@@ -225,7 +225,8 @@ _STAGED: set[Path] = set()
 _MAX_STAGED = 3
 
 
-async def _scratch() -> AsyncIterator[tuple[Path, ExitStack]]:
+@contextmanager
+def _scratch() -> Iterator[Path]:
     if browser_admission.closing:
         raise HTTPException(503, "Service is shutting down")
     if len(_STAGED) >= _MAX_STAGED:
@@ -234,44 +235,47 @@ async def _scratch() -> AsyncIterator[tuple[Path, ExitStack]]:
         root = Path(name)
         _STAGED.add(root)
         try:
-            with ExitStack() as files:
-                yield root, files
+            yield root
         finally:
             _STAGED.remove(root)
+
+
+async def _staging() -> AsyncIterator[ExitStack]:
+    """Hold what the transfer staged until the response has ended."""
+    with ExitStack() as files:
+        yield files
+
+
+async def _stage(
+    browser: BrowserFactory, edition: Edition, files: ExitStack
+) -> tuple[Path, int]:
+    """Transfer the file in a browser of its own, closed again on return."""
+    async with browser() as dep:
+        # Only the browser's owner takes scratch, never a request in the queue.
+        root = files.enter_context(_scratch())
+        try:
+            async with asyncio.timeout(edition.timeout / 1000):
+                return root / "payload", await _transfer(dep.page, edition, root)
+        except TimeoutError:
+            raise HTTPException(408, "EPUB transfer timed out") from None
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502, "Invalid EPUB transfer") from None
 
 
 async def deliver(
     edition: Edition,
     request: Request,
-    dep: Annotated[BrowserDepClass, Depends(get_browser, scope="function")],
-    scratch: Annotated[tuple[Path, ExitStack], Depends(_scratch, scope="request")],
+    browser: Annotated[BrowserFactory, Depends(get_browser_factory)],
+    files: Annotated[ExitStack, Depends(_staging, scope="request")],
 ) -> StreamingResponse:
     """Release the browser before sending the verified staged file."""
-    root, files = scratch
-    task = asyncio.create_task(_transfer(dep.page, edition, root))
-    stop = asyncio.create_task(wait_for_disconnect(request))
-    try:
-        async with asyncio.timeout(edition.timeout / 1000):
-            done, _ = await asyncio.wait(
-                (task, stop), return_when=asyncio.FIRST_COMPLETED
-            )
-            if stop in done:
-                raise HTTPException(499, "Client disconnected")  # noqa: TRY301
-            size = task.result()
-    except TimeoutError:
-        raise HTTPException(408, "EPUB transfer timed out") from None
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(502, "Invalid EPUB transfer") from None
-    finally:
-        task.cancel()
-        stop.cancel()
-        await asyncio.gather(task, stop, return_exceptions=True)
+    payload, size = await run_until_disconnect(_stage(browser, edition, files), request)
 
     # The generator may still be suspended at yield when the send is cancelled.
     # Close its handle before removing scratch, even on Windows.
-    stream = files.enter_context((root / "payload").open("rb"))
+    stream = files.enter_context(payload.open("rb"))
 
     async def chunks() -> AsyncIterator[bytes]:
         while chunk := stream.read(CHUNK):

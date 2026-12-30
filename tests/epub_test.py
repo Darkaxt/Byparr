@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -15,9 +16,10 @@ from starlette.testclient import TestClient
 from main import app
 from src import epub as delivery
 from src import middlewares
-from src.utils import get_browser
+from src.utils import get_browser_factory
 from tests.fixtures.responses.server import epub
 from tests.main_test import fake_dep
+from tests.post_test import lease_for
 
 ORIGIN = "https://catalogue.invalid"
 URL = ORIGIN + "/book/edition/title.html"
@@ -50,6 +52,7 @@ async def test_stalled_asgi_send_releases_browser_and_scratch(monkeypatch):
     roots = []
     starts = []
 
+    @asynccontextmanager
     async def browser() -> AsyncIterator[object]:
         try:
             yield fake_dep()
@@ -79,7 +82,7 @@ async def test_stalled_asgi_send_releases_browser_and_scratch(monkeypatch):
             await asyncio.Event().wait()
 
     monkeypatch.setattr(delivery, "_transfer", stage)
-    app.dependency_overrides[get_browser] = browser
+    app.dependency_overrides[get_browser_factory] = lambda: browser
     scope = {
         "type": "http",
         "method": "POST",
@@ -91,7 +94,7 @@ async def test_stalled_asgi_send_releases_browser_and_scratch(monkeypatch):
         async with asyncio.timeout(2):
             await app(scope, receive, send)
     finally:
-        del app.dependency_overrides[get_browser]
+        del app.dependency_overrides[get_browser_factory]
     assert stalled.is_set()
     assert starts == [HTTPStatus.OK]
     assert released.is_set()
@@ -118,12 +121,12 @@ def test_only_complete_epub_leaves_staging(monkeypatch, partial):
         ]
     )
     uid = str(uuid4())
-    app.dependency_overrides[get_browser] = lambda: dep
+    app.dependency_overrides[get_browser_factory] = lambda: lease_for(dep)
     try:
         with TestClient(app) as client:
             reply = client.post("/v1/epub", json={"url": URL, "requestId": uid})
     finally:
-        del app.dependency_overrides[get_browser]
+        del app.dependency_overrides[get_browser_factory]
     if partial:
         assert reply.status_code == HTTPStatus.BAD_GATEWAY
         assert reply.json() == {"detail": "Invalid EPUB transfer"}
@@ -143,7 +146,7 @@ def test_foreign_edition_never_enters_browser(monkeypatch):
     def unexpected() -> None:
         pytest.fail("unexpected browser admission")
 
-    app.dependency_overrides[get_browser] = unexpected
+    app.dependency_overrides[get_browser_factory] = lambda: unexpected
     try:
         with TestClient(app) as client:
             for url in (
@@ -156,4 +159,4 @@ def test_foreign_edition_never_enters_browser(monkeypatch):
                     == HTTPStatus.UNPROCESSABLE_ENTITY
                 )
     finally:
-        del app.dependency_overrides[get_browser]
+        del app.dependency_overrides[get_browser_factory]
