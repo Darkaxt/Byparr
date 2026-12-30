@@ -120,7 +120,11 @@ app = FastAPI(
 )
 app.add_middleware(GZipMiddleware)
 app.add_middleware(LogRequest)
-app.add_middleware(LimitBody)  # outermost: before anything reads the body
+app.add_middleware(  # outermost: before anything reads the body
+    LimitBody,
+    # Its handler checks the timeout and admission before the size.
+    admits_first="/v1/recognize" if RECOGNITION_BACKEND != "off" else None,
+)
 install(app)
 
 app.include_router(router=router)

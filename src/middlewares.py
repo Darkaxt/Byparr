@@ -24,9 +24,10 @@ MAX_REQUEST_BYTES = 8 * 1024 * 1024
 class LimitBody:
     """Refuse an oversized request while it arrives, before anything parses it."""
 
-    def __init__(self, app: ASGIApp):
-        """Wrap the whole application."""
+    def __init__(self, app: ASGIApp, admits_first: str | None = None):
+        """Wrap the application; one POST path judges its declared size itself."""
         self.app = app
+        self.admits_first = admits_first
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Check the declared size first, then count what really arrives."""
@@ -34,7 +35,12 @@ class LimitBody:
             return await self.app(scope, receive, send)
         refusal = JSONResponse({"detail": "Request body is too large"}, 413)
         declared = Headers(scope=scope).get("content-length", "")
-        if declared.isdecimal() and int(declared[:20]) > MAX_REQUEST_BYTES:
+        deferred = scope["method"] == "POST" and scope["path"] == self.admits_first
+        if (
+            not deferred
+            and declared.isdecimal()
+            and int(declared[:20]) > MAX_REQUEST_BYTES
+        ):
             return await refusal(scope, receive, send)
         received, started = 0, False
 
