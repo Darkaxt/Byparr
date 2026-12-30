@@ -249,13 +249,8 @@ class WorkerClient:
                 tasks=tuple(sorted(self.tasks)),
             )
 
-        if isinstance(frame.get("name"), str) and frame["name"]:
-            self.name = frame["name"]
-        if isinstance(frame.get("model"), str) and frame["model"]:
-            self.model = frame["model"]
-        raw_tasks = frame.get("tasks")
-        if isinstance(raw_tasks, list) and all(isinstance(t, str) for t in raw_tasks):
-            self.tasks = frozenset(raw_tasks)
+        if status != "starting":
+            self._learn_engine(frame)
         if status == "ok":
             self._unhealthy = False
         return ProbeResult(
@@ -264,6 +259,16 @@ class WorkerClient:
             model=self.model,
             tasks=tuple(sorted(self.tasks)),
         )
+
+    def _learn_engine(self, frame: dict[str, Any]) -> None:
+        """Take over what a loaded engine says; a starting one does not know yet."""
+        if isinstance(frame.get("name"), str) and frame["name"]:
+            self.name = frame["name"]
+        if isinstance(frame.get("model"), str) and frame["model"]:
+            self.model = frame["model"]
+        raw_tasks = frame.get("tasks")
+        if isinstance(raw_tasks, list) and all(isinstance(t, str) for t in raw_tasks):
+            self.tasks = frozenset(raw_tasks)
 
     async def recognize(
         self,

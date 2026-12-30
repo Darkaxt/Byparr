@@ -762,3 +762,47 @@ async def test_full_r25_and_r27_matrix_both_backends(mode: str) -> None:
         await service.close()
         if worker_ctx is not None:
             await worker_ctx.__aexit__(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_cold_probe_does_not_take_the_tasks_away() -> None:
+    """R2.7: a starting worker answers 503, before and after /ready asked it."""
+    starting = {"v": 1, "status": "starting", "name": "", "model": "", "tasks": []}
+    ready = {"v": 1, "status": "ok", "name": "fake", "model": "f1"}
+    state = {"answer": starting, "probes": 0}
+
+    async def handler(frame, images, _reader, _writer) -> dict[str, Any]:
+        if frame["op"] == "probe":
+            state["probes"] += 1
+            return state["answer"]
+        scores = [0.9] * (len(frame["labels"]) or len(images) - 1)
+        return {**state["answer"], "scores": scores}
+
+    async with _FakeWorker(handler) as worker:
+        service = RecognitionService(WorkerClient(worker.address))
+        transport = httpx.ASGITransport(app=_make_app(service))
+        image = _b64(PNG_A)
+        requests = (
+            {"task": "classify", "image": image, "labels": ["a", "b"]},
+            {"task": "similarity", "image": image, "candidates": [image]},
+        )
+
+        async def both() -> list[int]:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test", timeout=5.0
+            ) as client:
+                return [
+                    (await client.post("/v1/recognize", json=body)).status_code
+                    for body in requests
+                ]
+
+        try:
+            assert await both() == [503, 503]
+            status = await asyncio.wait_for(service.probe_status(), timeout=2.0)
+            assert (status["backend"], status["state"]) == ("worker", "starting")
+            assert await both() == [503, 503]
+            state["answer"] = ready
+            assert await both() == [200, 200]
+            assert state["probes"] == 1
+        finally:
+            await asyncio.wait_for(service.close(), timeout=2.0)
