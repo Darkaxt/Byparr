@@ -214,11 +214,11 @@ def decide(
         if isinstance(score, bool) or not isinstance(score, (int, float)):
             msg = "Score must be a finite number"
             raise TypeError(msg)
-        value = float(score)
-        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        # Compared before float(), which fails on a huge integer; NaN fails here too.
+        if not (0.0 <= score <= 1.0):
             msg = "Score must be finite and between 0 and 1"
             raise ValueError(msg)
-        validated.append(value)
+        validated.append(float(score))
 
     if task == "classify":
         ranked = sorted(enumerate(validated), key=lambda pair: pair[1], reverse=True)

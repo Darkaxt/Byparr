@@ -657,7 +657,19 @@ async def test_blocked_stdin_child_ends_on_deadline_and_half_close() -> None:
 
 
 @pytest.mark.asyncio
-async def test_corrupt_child_reply_kills_child_and_recovers() -> None:
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        '{"op":"result","status":"bogus","scores":"nope"}',
+        '{"op":"result","status":["ok"],"scores":[0.9,0.1]}',
+        '{"op":"result","status":"ok","scores":[NaN,0.1]}',
+        '{"op":"result","status":"ok","scores":[1' + "0" * 400 + ",0.1]}",
+        '{"op":"result","status":"ok","scores":[' + "1e15," * 4000 + "0]}",
+        '{"op":"result","status":"cancelled"}',
+    ],
+    ids=["bogus", "status-array", "nan", "huge", "too-long-to-pass-on", "cancelled"],
+)
+async def test_corrupt_child_reply_kills_child_and_recovers(bad_reply: str) -> None:
     """A child returning a malformed pipe message is killed, returns failed, and restarts."""
     bad_child = (
         "import json, os, struct, sys; "
@@ -668,7 +680,7 @@ async def test_corrupt_child_reply_kills_child_and_recovers() -> None:
         "hdr = sys.stdin.buffer.read(4); "
         "n = struct.unpack('>I', hdr)[0]; "
         "sys.stdin.buffer.read(n); "
-        "bad = json.dumps({'op':'result','status':'bogus','scores':'nope'}).encode(); "
+        "bad = sys.argv[1].encode(); "
         "sys.stdout.buffer.write(struct.pack('>I', len(bad)) + bad); "
         "sys.stdout.buffer.flush()"
     )
@@ -676,7 +688,7 @@ async def test_corrupt_child_reply_kills_child_and_recovers() -> None:
         "tcp:127.0.0.1:0",
         "fixture",
         initial_backoff=0.1,
-        child_command=[sys.executable, "-c", bad_child],
+        child_command=[sys.executable, "-c", bad_child, bad_reply],
     )
     await server.start()
     try:

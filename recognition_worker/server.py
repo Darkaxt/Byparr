@@ -446,20 +446,21 @@ class WorkerServer:
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
 
-    async def _send_response(
-        self,
-        writer: asyncio.StreamWriter,
-        status: str,
-        scores: list[float] | None = None,
-    ) -> None:
-        payload = make_response(
-            status,
-            name=self._engine_info.name,
-            model=self._engine_info.model,
-            tasks=self._engine_info.tasks,
-            scores=scores,
+    def _encode_response(
+        self, status: str, scores: list[float] | None = None
+    ) -> bytes:
+        return encode_frame(
+            make_response(
+                status,
+                name=self._engine_info.name,
+                model=self._engine_info.model,
+                tasks=self._engine_info.tasks,
+                scores=scores,
+            )
         )
-        writer.write(encode_frame(payload))
+
+    async def _send_response(self, writer: asyncio.StreamWriter, status: str) -> None:
+        writer.write(self._encode_response(status))
         await writer.drain()
 
     async def _handle_client(
@@ -605,6 +606,8 @@ class WorkerServer:
         if job_task in done:
             try:
                 status, scores = job_task.result()
+                # A reply that cannot be passed on is as corrupt as an unreadable one.
+                response = self._encode_response(status, scores)
             except Exception as exc:
                 logger.error("job_child_failed type=%s", type(exc).__name__)  # noqa: TRY400
                 await self._kill_child(child)
@@ -619,7 +622,8 @@ class WorkerServer:
                 self._state = "ready"
             logger.info("job_finished status=%s", status)
             with contextlib.suppress(OSError):
-                await self._send_response(writer, status, scores=scores)
+                writer.write(response)
+                await writer.drain()
             return
 
         logger.info("job_cancelled")

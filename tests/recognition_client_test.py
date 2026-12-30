@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import logging
 import struct
 import time
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
+from src.errors import install
 from src.http_policy import Deadline
+from src.recognition.api import build_router
 from src.recognition.backends import (
     BackendBadImage,
     BackendInvalid,
@@ -410,5 +416,121 @@ async def test_probe_status_single_flight_and_unhealthy_caching() -> None:
         assert probe_calls == 1
     finally:
         await service.close()
+        server.close()
+        await server.wait_closed()
+
+
+OK_REPLY = {"v": 1, "status": "ok", "name": "w", "model": "m", "scores": [0.9, 0.1]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        {"status": ["leak-7f3a"]},
+        {"status": {"leak-7f3a": 1}},
+        {"status": None},
+        {"status": 7},
+        {"scores": [10**400, 0.1]},
+        {"scores": [float("nan"), 0.1]},
+        {"scores": ["leak-7f3a", 0.1]},
+        {"scores": [True, 0.1]},
+        {"scores": [0.9]},
+        {"name": 7},
+        {"name": "leak-7f3a\ud800"},
+        {"model": "leak-7f3a\ud800"},
+    ],
+    ids=[
+        "status-array",
+        "status-object",
+        "status-missing",
+        "status-number",
+        "score-huge",
+        "score-nan",
+        "score-string",
+        "score-true",
+        "score-count",
+        "name-number",
+        "name-surrogate",
+        "model-surrogate",
+    ],
+)
+async def test_malformed_answer_is_502(
+    wrong: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Whatever nonsense the worker answers: 502, a free slot and a silent log."""
+    reply = {k: v for k, v in {**OK_REPLY, **wrong}.items() if v is not None}
+
+    async def handler(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            (length,) = struct.unpack("!I", await reader.readexactly(4))
+            frame = json.loads(await reader.readexactly(length))
+            for size in frame["images"]:
+                await reader.readexactly(size)
+            writer.write(_pack(reply))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server, address = await _start_server(handler)
+    service = RecognitionService(WorkerClient(address), queue_limit=0)
+    app = FastAPI()
+    install(app)
+    app.include_router(build_router(service))
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    body = {
+        "task": "classify",
+        "image": base64.b64encode(PNG).decode("ascii"),
+        "labels": ["a", "b"],
+    }
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            with caplog.at_level(logging.DEBUG):
+                answer = await http.post("/v1/recognize", json=body)
+            assert (answer.status_code, answer.json()) == (
+                502,
+                {"detail": "Recognition backend returned an invalid response"},
+            )
+            assert service.admission.active == 0
+            for leak in ("leak-7f3a", "ud800", "0" * 50):
+                assert leak not in caplog.text
+
+            reply = OK_REPLY
+            answer = await http.post("/v1/recognize", json=body)
+            assert (answer.status_code, answer.json()["outcome"]) == (200, "recognized")
+    finally:
+        await service.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_probe_ignores_text_that_cannot_be_encoded() -> None:
+    """A name or model with a lone surrogate must not break /ready."""
+
+    async def handler(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            (length,) = struct.unpack("!I", await reader.readexactly(4))
+            await reader.readexactly(length)
+            writer.write(
+                _pack({"v": 1, "status": "ok", "name": "w\ud800", "model": "m\udfff"})
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server, address = await _start_server(handler)
+    client = WorkerClient(address)
+    try:
+        probe = await client.probe()
+        assert (probe.state, probe.name, probe.model) == ("ready", "worker", "unknown")
+    finally:
+        await client.close()
         server.close()
         await server.wait_closed()

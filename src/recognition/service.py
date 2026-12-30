@@ -291,10 +291,7 @@ class RecognitionService:
                 min_margin=min_margin,
             )
         except (TypeError, ValueError):
-            return JSONResponse(
-                {"detail": "Recognition backend returned invalid scores"},
-                status_code=502,
-            )
+            raise BackendInvalid from None
         response = RecognizeResponse(
             outcome=decision.outcome,
             backend=result.name,

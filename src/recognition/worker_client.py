@@ -7,7 +7,7 @@ import contextlib
 import json
 import struct
 from ipaddress import ip_address
-from typing import Any
+from typing import Any, TypeGuard
 
 from src.http_policy import Deadline
 from src.recognition.backends import (
@@ -104,6 +104,13 @@ async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
     if data.get("v") != PROTOCOL_VERSION:
         raise BackendInvalid
     return data
+
+
+def _is_text(value: object) -> TypeGuard[str]:
+    """Accept a string that UTF-8 can carry; JSON also allows lone surrogates."""
+    return isinstance(value, str) and not any(
+        "\ud800" <= char <= "\udfff" for char in value
+    )
 
 
 async def _close_writer(
@@ -262,10 +269,12 @@ class WorkerClient:
 
     def _learn_engine(self, frame: dict[str, Any]) -> None:
         """Take over what a loaded engine says; a starting one does not know yet."""
-        if isinstance(frame.get("name"), str) and frame["name"]:
-            self.name = frame["name"]
-        if isinstance(frame.get("model"), str) and frame["model"]:
-            self.model = frame["model"]
+        name = frame.get("name")
+        if _is_text(name) and name:
+            self.name = name
+        model = frame.get("model")
+        if _is_text(model) and model:
+            self.model = model
         raw_tasks = frame.get("tasks")
         if isinstance(raw_tasks, list) and all(isinstance(t, str) for t in raw_tasks):
             self.tasks = frozenset(raw_tasks)
@@ -330,8 +339,8 @@ class WorkerClient:
             model = frame.get("model")
             scores = frame.get("scores")
             if (
-                not isinstance(name, str)
-                or not isinstance(model, str)
+                not _is_text(name)
+                or not _is_text(model)
                 or not isinstance(scores, list)
             ):
                 raise BackendInvalid
@@ -342,7 +351,8 @@ class WorkerClient:
             raise BackendUnsupported("task")
         if status == "bad_image":
             raise BackendBadImage
-        if status in {"busy", "starting"}:
+        # A tuple, not a set: a malformed status may be unhashable.
+        if status in ("busy", "starting"):
             raise BackendUnavailable
         raise BackendInvalid
 
