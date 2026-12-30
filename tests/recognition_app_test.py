@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from main import app as app_without_recognition
 from src import consts, endpoints
@@ -85,3 +87,30 @@ async def test_declared_size_is_judged_after_timeout_and_admission(
     assert (await _post(enabled.app, body=b"x" * (9 * MIB)))[0] == 413
     assert (await _post(enabled.app, path="/v1", headers=large))[0] == 413
     assert (await _post(app_without_recognition, headers=large))[0] == 413
+
+
+def _references(node: object) -> Iterator[str]:
+    """Yield every $ref and discriminator target of a document."""
+    if isinstance(node, dict):
+        if isinstance(node.get("$ref"), str):
+            yield node["$ref"]
+        if "propertyName" in node and isinstance(node.get("mapping"), dict):
+            yield from node["mapping"].values()
+        for value in node.values():
+            yield from _references(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _references(value)
+
+
+def test_every_reference_in_the_document_resolves(enabled: ModuleType) -> None:
+    """A schema reader finds both request types of /v1/recognize."""
+    document = TestClient(enabled.app).get("/openapi.json").json()
+    references = set(_references(document))
+    for name in ("ClassifyRequest", "SimilarityRequest"):
+        assert f"#/components/schemas/{name}" in references
+    for reference in references:
+        node = document
+        for key in reference.removeprefix("#/").split("/"):
+            assert key in node, reference
+            node = node[key]

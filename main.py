@@ -133,6 +133,7 @@ app.include_router(router=relay_router)
 
 if RECOGNITION_BACKEND != "off":
     from src.recognition.api import build_router as build_recognition_router
+    from src.recognition.api import document_requests
     from src.recognition.backends import create_backend
     from src.recognition.service import RecognitionService
 
@@ -148,6 +149,7 @@ if RECOGNITION_BACKEND != "off":
         _ADMISSIONS = (*_ADMISSIONS, _recognition_service)
         set_recognition_probe(_recognition_service.probe_status)
         app.include_router(router=build_recognition_router(_recognition_service))
+        document_requests(app)
 
 
 async def init():
