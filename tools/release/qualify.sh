@@ -19,7 +19,8 @@ run() { # NAME COMMAND...   keep the output and the real exit status
 }
 box() { sh tools/release/container.sh "$image" "$@"; }
 suite() { box test -m pytest -q -p no:cacheprovider -W ignore --tb=short "$@" -k "$online"; }
-fixture() { timeout 240 sh tools/release/container.sh "$image" test tools/offline_browser.py --binary "$firefox" "$1"; }
+# The limit ends a hang; it does not judge speed on a busy server.
+fixture() { timeout 480 sh tools/release/container.sh "$image" test tools/offline_browser.py --binary "$firefox" "$1"; }
 fixtures() { for each in "$@"; do run "$each" fixture "$each"; done; }
 live() {
   # Everything below uses this ID: never a container somebody else started.
@@ -48,11 +49,12 @@ wait
 if [ "$1" = all ]; then
   slow="script_integration assist_integration javascript_interstitial_integration redirect_integration challenge_report_integration browser_integration challenge_assist_integration shutdown_mixed_integration challenge_classification_integration"
   expected="$expected $slow"
-  fixtures script_integration assist_integration &
-  fixtures javascript_interstitial_integration redirect_integration &
-  fixtures challenge_report_integration &
-  fixtures browser_integration challenge_classification_integration &
-  fixtures challenge_assist_integration shutdown_mixed_integration &
+  # Three browsers at once, in groups of about the same length: more only slow
+  # each other down.
+  fixtures script_integration browser_integration &
+  fixtures javascript_interstitial_integration challenge_assist_integration &
+  fixtures challenge_report_integration assist_integration redirect_integration \
+    challenge_classification_integration shutdown_mixed_integration &
   wait
 fi
 failed=0

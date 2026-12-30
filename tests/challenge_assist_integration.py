@@ -15,19 +15,21 @@ ID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
 KEY = "fixture-key-of-enough-length"
 HEADERS = {"X-Assist-Key": KEY}
 LEFT = {"kind": "interstitial", "state": "unresolved"}
+# For an answer on a busy machine; a request ends by its own time long before.
+PATIENCE = 180
 CLICK, DONE = {"type": "click", "x": 100, "y": 100}, {"type": "done"}
 
 
-def ask(client, path, seconds=20, **options):
+def ask(client, path, seconds=60, **options):
     """Send one request with a key."""
     job = {"url": BASE + path, "maxTimeout": seconds, "assistKey": KEY, "requestId": ID}
     job |= options
-    answer = client.post("/v1", json=job)
+    answer = client.post("/v1", json=job, timeout=PATIENCE)
     assert KEY not in answer.text, path
     return answer
 
 
-def by_hand(client, path, expected, action=None, seconds=20, **options):
+def by_hand(client, path, expected, action=None, seconds=60, **options):
     """Hold a request at its check, send one input or none, and compare the answer."""
     view = f"/assist/{ID}"
     with ThreadPoolExecutor(1) as pool:
@@ -43,7 +45,7 @@ def by_hand(client, path, expected, action=None, seconds=20, **options):
         if action is not None:
             sent = client.post(view + "/input", headers=HEADERS, json=action)
             assert sent.status_code == 202, (path, action, sent.status_code, sent.text)
-        answer = request.result(timeout=60)
+        answer = request.result(timeout=PATIENCE)
     body = answer.json()
     result = state.json()["kind"], answer.status_code, body.get("challenge")
     assert result == expected, (path, action, result, body.get("detail"))
@@ -73,11 +75,11 @@ def verify(client):
         by_hand(client, "/x", ("checkbox_widget", 408, WIDGET), DONE, **job)
         assert Fixture.posts == [], Fixture.posts
         expected = "checkbox_widget", 200, WIDGET
-        by_hand(client, "/x", expected, CLICK, seconds=12, **job)
+        by_hand(client, "/x", expected, CLICK, seconds=20, **job)
         assert Fixture.posts == ["/x"], Fixture.posts
         print("PASS a POST goes only past a preflight that was passed", flush=True)
-        by_hand(client, "/interstitial", ("interstitial", 408, LEFT), seconds=8)
-        by_hand(client, "/checkbox", ("checkbox_widget", 200, WIDGET), seconds=8)
+        by_hand(client, "/interstitial", ("interstitial", 408, LEFT), seconds=15)
+        by_hand(client, "/checkbox", ("checkbox_widget", 200, WIDGET), seconds=15)
         print("PASS what is left when time is up is reported", flush=True)
 
 

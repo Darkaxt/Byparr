@@ -112,7 +112,9 @@ def start_service(
     )
 
 
-def post_v1(port: int, payload: dict) -> tuple[int | None, str]:
+def post_v1(
+    port: int, payload: dict, timeout: float = 30
+) -> tuple[int | None, str]:
     body = json.dumps(payload).encode()
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1",
@@ -121,7 +123,7 @@ def post_v1(port: int, payload: dict) -> tuple[int | None, str]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as reply:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=timeout) as reply:  # noqa: S310
             return reply.status, reply.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode("utf-8", errors="replace")

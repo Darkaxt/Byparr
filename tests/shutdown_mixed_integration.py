@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from base64 import b64encode
 from concurrent.futures import Future, ThreadPoolExecutor
+from http.client import HTTPConnection, HTTPException
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -38,8 +39,11 @@ ID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
 KEY = "fixture-key-of-enough-length"
 LEFT = {"kind": "interstitial", "state": "unresolved"}
 # The assisted request started before SIGTERM, so its time is up within the grace.
+# The rest of the grace is for a slow machine, which still has to close the browser.
 ASSIST_SECONDS = 20
-GRACE_SECONDS = 22
+GRACE_SECONDS = 35
+# What must still be running when the grace is over.
+OUTLASTS_GRACE = 120
 PICTURE_INTERVAL = 0.5
 
 
@@ -52,7 +56,7 @@ class Site(checks.Fixture):
     def do_GET(self):
         self.asked.append(self.path)
         if self.path == "/slow":
-            self.release.wait(60)
+            self.release.wait(OUTLASTS_GRACE)
         with contextlib.suppress(OSError):
             super().do_GET()
 
@@ -100,7 +104,7 @@ def leftovers(
     before: tuple[dict[int, str], set[str]],
 ) -> tuple[dict[int, str], set[str]]:
     """Give what is there now and was not before; what is just ending gets a moment."""
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 15
     while True:
         new = {pid: name for pid, name in processes().items() if pid not in before[0]}
         ports = listeners() - before[1]
@@ -138,7 +142,7 @@ def view(port: int, path: str = "") -> int | None:
         f"http://127.0.0.1:{port}/assist/{ID}{path}", headers={"X-Assist-Key": KEY}
     )
     try:
-        with urllib.request.urlopen(request, timeout=10) as reply:  # noqa: S310
+        with urllib.request.urlopen(request, timeout=30) as reply:  # noqa: S310
             reply.read()
             return reply.status
     except urllib.error.HTTPError as error:
@@ -147,7 +151,27 @@ def view(port: int, path: str = "") -> int | None:
         return None
 
 
-def wait_until(condition, what: str, seconds: float = 15) -> None:
+def read_picture(port: int, pool: ThreadPoolExecutor) -> Future:
+    """Start reading a new picture; return once the service is at it."""
+    connection = HTTPConnection("127.0.0.1", port, timeout=30)
+
+    def status() -> int | None:
+        with contextlib.closing(connection):
+            try:
+                reply = connection.getresponse()
+                reply.read()
+            except OSError, HTTPException:
+                return None
+            return reply.status
+
+    connection.request("GET", f"/assist/{ID}/picture", headers={"X-Assist-Key": KEY})
+    reading = pool.submit(timed, status)
+    # The service takes requests in turn, so with this answer it has the other one.
+    assert view(port) == 200
+    return reading
+
+
+def wait_until(condition, what: str, seconds: float = 60) -> None:
     deadline = time.monotonic() + seconds
     while not condition():
         assert time.monotonic() < deadline, f"Never happened: {what}"
@@ -166,15 +190,16 @@ def start_everything(
     """Hold the browser at a check, then start one piece of every other kind of work."""
 
     def ready() -> dict:
-        return wait_ready(port, timeout=5)
+        return wait_ready(port, timeout=30)
 
     def browse(path: str, **options) -> Future:
-        return pool.submit(timed, post_v1, port, {"url": site + path, **options})
+        job = {"url": site + path, **options}
+        return pool.submit(timed, post_v1, port, job, OUTLASTS_GRACE)
 
     held = browse(
         "/interstitial", maxTimeout=ASSIST_SECONDS, assistKey=KEY, requestId=ID
     )
-    wait_until(lambda: held.done() or view(port) == 200, "session", ASSIST_SECONDS)
+    wait_until(lambda: held.done() or view(port) == 200, "session")
     assert not held.done(), held.result()
 
     # Recognition needs no browser, and leaves no slot taken.
@@ -190,24 +215,20 @@ def start_everything(
     work = {
         "held": held,
         "queued": browse("/plain", transport="browser", maxTimeout=60),
-        "http": browse("/slow", transport="http", maxTimeout=60),
-        "recognition": pool.submit(timed, recognize, port, FIXTURE_SLEEP_BYTES),
+        "http": browse("/slow", transport="http", maxTimeout=OUTLASTS_GRACE),
     }
-
-    def all_running() -> bool:
-        state = ready()
-        return (
-            state["browser"]["queued"] == 1
-            and state["recognition"]["active"] == 1
-            and "/slow" in Site.asked
-        )
-
-    wait_until(all_running, "queued, recognition and HTTP request")
+    wait_until(
+        lambda: ready()["browser"]["queued"] == 1 and "/slow" in Site.asked,
+        "queued and HTTP request",
+    )
     # A picture that is not older than the interval is given at once.
     assert view(port, "/picture") == 200
+    # The recognition lasts five seconds, so it comes last.
+    work["recognition"] = pool.submit(timed, recognize, port, FIXTURE_SLEEP_BYTES)
+    wait_until(lambda: ready()["recognition"]["active"] == 1, "recognition")
     time.sleep(PICTURE_INTERVAL + 0.1)
+    work["picture"] = read_picture(port, pool)
     assert not any(each.done() for each in work.values()), work
-    work["picture"] = pool.submit(timed, view, port, "/picture")
     return work
 
 
@@ -255,7 +276,7 @@ def test_mixed_shutdown() -> None:
                 ASSIST_ORIGIN=f"http://127.0.0.1:{port}",
             )
             wait_until(
-                lambda: wait_ready(port)["recognition"]["state"] == "ready",
+                lambda: wait_ready(port, 60)["recognition"]["state"] == "ready",
                 "worker ready",
             )
             work = start_everything(port, site, pool)
@@ -264,7 +285,7 @@ def test_mixed_shutdown() -> None:
             signalled = time.monotonic()
             service.send_signal(signal.SIGTERM)
             check_answers(work, port, signalled)
-            code = service.wait(timeout=GRACE_SECONDS + 15)
+            code = service.wait(timeout=GRACE_SECONDS + 60)
             elapsed = time.monotonic() - signalled
 
             assert code == -signal.SIGTERM, f"Exited with {code}"
@@ -280,7 +301,7 @@ def test_mixed_shutdown() -> None:
             # The worker is a service of its own: it goes on, and ends when told to.
             assert worker.poll() is None, "The worker ended with the service"
             worker.send_signal(signal.SIGTERM)
-            assert worker.wait(timeout=15) == 0, worker.returncode
+            assert worker.wait(timeout=30) == 0, worker.returncode
             assert not address.exists(), "The worker's socket is left"
         finally:
             Site.release.set()

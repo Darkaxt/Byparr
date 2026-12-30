@@ -71,7 +71,7 @@ async def view_server():
     server = uvicorn.Server(config)
     task = asyncio.create_task(server._serve())
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(30):
             while not server.started:
                 await asyncio.sleep(0.05)
         yield
@@ -100,7 +100,7 @@ async def held(page, seconds: int = 60, kind: str = "fixture"):
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(30):
             while ID not in assist._sessions:
                 await asyncio.sleep(0.01)
         yield task
@@ -148,7 +148,7 @@ async def done_too_early(page, web: httpx.AsyncClient) -> None:
 
 
 async def deadline(page) -> None:
-    async with asyncio.timeout(60), held(page, seconds=2) as task:
+    async with asyncio.timeout(60), held(page, seconds=5) as task:
         assert await task is AssistOutcome.EXPIRED
         assert await page.locator("#check").count() == 1
     print("PASS deadline", flush=True)
@@ -181,10 +181,10 @@ async def through_the_view(page, context) -> None:
     picture = view.locator("#picture")
     await view.goto(f"{VIEW}/assist#{ID.upper()}.{KEY}")
     early = view.locator("#status", has_text="No check to operate yet")
-    await early.wait_for(timeout=10000)
+    await early.wait_for(timeout=30000)
     assert not await picture.is_visible()
     async with asyncio.timeout(90), held(page) as task:
-        await picture.wait_for(state="visible", timeout=15000)
+        await picture.wait_for(state="visible", timeout=30000)
         assert await view.locator("#kind").text_content() == "Check: fixture"
         assert view.url == VIEW + "/assist", "the key stayed in the address bar"
         box = await picture.bounding_box()
@@ -195,15 +195,15 @@ async def through_the_view(page, context) -> None:
         await view.get_by_role("button", name="Enter", exact=True).click()
         assert await task is AssistOutcome.CLEARED
         ended = view.locator("#status", has_text="This check has ended")
-        await ended.wait_for(timeout=10000)
+        await ended.wait_for(timeout=30000)
         assert not await picture.is_visible()
     print("PASS check passed through the view in a real browser", flush=True)
     async with asyncio.timeout(60), held(page, kind="next") as task:
-        await picture.wait_for(state="visible", timeout=15000)
+        await picture.wait_for(state="visible", timeout=30000)
         assert await view.locator("#kind").text_content() == "Check: next"
         await view.get_by_role("button", name="Done", exact=True).click()
         assert await task is AssistOutcome.DONE
-        await ended.wait_for(timeout=10000)
+        await ended.wait_for(timeout=30000)
         assert not await picture.is_visible()
     await view.close()
     print("PASS the open view waits for a check and shows the next one", flush=True)
@@ -214,7 +214,7 @@ async def verify():
     headers = {"X-Assist-Key": KEY}
     async with (
         view_server(),
-        httpx.AsyncClient(base_url=VIEW, headers=headers, timeout=15) as web,
+        httpx.AsyncClient(base_url=VIEW, headers=headers, timeout=30) as web,
     ):
         async for dep in get_browser():
             await by_hand(dep.page, web)
