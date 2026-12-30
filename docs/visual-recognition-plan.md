@@ -62,7 +62,7 @@ cancels.
 - Evidence: synthetic shapes and colours classified and compared; hostile images
   refused; worker without network; the kill of R4.4 repeated under the worker's real
   limits. The memory of the largest allowed request is measured before the model is
-  settled. Benchmark table against the tolerances of R5.3.
+  settled. One short benchmark, as R5.3 says.
 
 ## Stage 4: challenge report and assist (R6, part of R7)
 

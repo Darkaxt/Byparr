@@ -124,12 +124,11 @@ Not based on another program. Status lives in the stage issues, not here.
   parsing, connecting, sending, the job and its answer. One task owns the receive
   events: it reads the body and then watches for the disconnect. A caller that leaves
   before its body was read is noticed at its admission at the latest.
-- **R5.3 Independence.** Recognition never takes or waits for a browser lease. Measured
-  under the production limits against recognition off: with a worker that is busy all
-  the time, a browser request on a local page takes at most 15 % longer (median) and
-  `/v1/epub` and `/load` on local pages at most 15 % longer as well, and `/ready`, `/v1`
-  over HTTP and `/v1/relay` stay under 100 ms at the 95th percentile on local fixtures; with an unavailable worker the difference is within 5 %. No restart
-  and no slot left taken afterwards.
+- **R5.3 Independence.** Recognition never takes or waits for a browser lease, causes no
+  restart and leaves no slot taken. One short benchmark records its effect on the other
+  endpoints, with a busy and with an unavailable worker. About 15 % for browser requests
+  and 100 ms for the fast endpoints are guides for judging it, not limits to be proved:
+  issue #43 asks for resource benchmarks and sets no figures.
 - **R5.4 Health.** When enabled, `/ready` has `recognition` with the backend, its
   state (`ready`, `busy`, `starting`, `unavailable`), active, queued and the limit. A probe takes at
   most 1 second and is reused for 10. An unavailable backend does not make the
