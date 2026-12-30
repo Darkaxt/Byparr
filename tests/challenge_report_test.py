@@ -192,6 +192,34 @@ def assist(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
+def watch_posts(site: Site) -> list[str]:
+    """Record each address that is really requested by POST; it shows no check."""
+    page, submitted = site.dep.page, []
+    answer = page.goto.return_value
+    routes: list[Callable] = []
+
+    async def route(_pattern: str, handler: Callable) -> None:
+        routes.append(handler)
+
+    async def goto(url: str, **_: object):
+        navigation = MagicMock(continue_=AsyncMock())
+        navigation.request.is_navigation_request.return_value = True
+        navigation.request.frame = page.main_frame
+        navigation.request.headers = {}
+        for handler in routes[-1:]:
+            await handler(navigation)
+        if any(
+            call.kwargs.get("method") == "POST"
+            for call in navigation.continue_.await_args_list
+        ):
+            submitted.append(url)
+            site.shown = None
+        return answer
+
+    page.route, page.goto = route, AsyncMock(side_effect=goto)
+    return submitted
+
+
 def post(**options: object):
     """Send one request with a short budget."""
     with TestClient(app) as client:
@@ -504,6 +532,56 @@ def test_preflight_page_can_be_handed_over(site: Site, assist: SimpleNamespace):
     job = {"cmd": "request.post", "postData": "x=1", "preflightUrl": URL}
     assert post(**job, assistKey=KEY).status_code == 200
     assert assist.kinds == ["interstitial"]
+
+
+@pytest.mark.parametrize("outcome", ["DONE", "EXPIRED"])
+@pytest.mark.parametrize("kind", ["checkbox_widget", "interstitial"])
+def test_check_left_on_the_preflight_stops_the_post(
+    site: Site, assist: SimpleNamespace, kind: str, outcome: str
+):
+    """The destination has no check, so only the preflight can report one."""
+    site.shown = kind
+    submitted = watch_posts(site)
+    assist.actions = [lambda: Outcome[outcome]]
+    job = {"cmd": "request.post", "postData": "x=1", "preflightUrl": URL + "/first"}
+    answer = post(**job, assistKey=KEY)
+    left = WIDGET if kind == "checkbox_widget" else unresolved(kind)
+    detail = "The check is still on the preflight page; the POST was not sent"
+    assert (answer.status_code, answer.json()) == (
+        408,
+        {"detail": detail, "challenge": left},
+    )
+    assert submitted == []
+    assert site.dep.page.goto.await_count == 1
+
+
+def test_widget_passed_on_the_preflight_lets_the_post_go_once(
+    site: Site, assist: SimpleNamespace
+):
+    """What a person passed there is no challenged POST."""
+    site.shown = "checkbox_widget"
+    submitted = watch_posts(site)
+
+    def finish() -> Outcome:
+        site.show(None)
+        return Outcome.CLEARED
+
+    assist.actions = [finish]
+    job = {"cmd": "request.post", "postData": "x=1", "preflightUrl": URL + "/first"}
+    answer = post(**job, assistKey=KEY)
+    assert answer.status_code == 200
+    assert "challenge" not in answer.json()
+    assert submitted == [URL]
+
+
+@pytest.mark.usefixtures("report")
+def test_widget_on_the_preflight_stops_nothing_without_a_key(site: Site):
+    """Nobody was asked to pass it."""
+    site.shown = "checkbox_widget"
+    submitted = watch_posts(site)
+    job = {"cmd": "request.post", "postData": "x=1", "preflightUrl": URL + "/first"}
+    assert post(**job).status_code == 200
+    assert submitted == [URL]
 
 
 def test_person_does_not_wait_for_an_idle_network(site: Site, assist: SimpleNamespace):

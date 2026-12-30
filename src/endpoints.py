@@ -489,7 +489,12 @@ async def _submit_navigation(
             assist_key=request.assist_key,
         )
         await setup_routes(preflight, dep)
-        await _navigate_and_solve(dep, preflight, timer)
+        try:
+            await _navigate_and_solve(dep, preflight, timer)
+        except HTTPException as error:
+            _stop_at_preflight(request, error)
+            raise
+        _stop_at_preflight(request)
         navigation_responses.clear()
     await setup_routes(request, dep)
     result = await submit()
@@ -509,6 +514,17 @@ async def _submit_navigation(
             detail="POST was challenged again after the single permitted replay; no further submission was made.",
         )
     return result
+
+
+def _stop_at_preflight(
+    request: LinkRequest, error: HTTPException | None = None
+) -> None:
+    """Send no POST past a check that a person was to pass and did not."""
+    work = browser_work.get()
+    if request.assist_key is not None and work is not None and work.check:
+        raise HTTPException(
+            408, "The check is still on the preflight page; the POST was not sent"
+        ) from error
 
 
 async def setup_routes(request: LinkRequest, dep: BrowserDepClass) -> None:

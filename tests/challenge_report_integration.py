@@ -4,6 +4,7 @@ import threading
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 from unittest.mock import patch
 
 import httpx
@@ -77,6 +78,8 @@ UNRESOLVED = {
 
 
 class Fixture(BaseHTTPRequestHandler):
+    posts: ClassVar[list[str]] = []
+
     def log_message(self, *_args):
         pass
 
@@ -91,6 +94,7 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.posts.append(self.path)
         self.path = "/checkbox"
         self.do_GET()
 

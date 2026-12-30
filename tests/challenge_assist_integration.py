@@ -6,10 +6,10 @@ from unittest.mock import patch
 
 from main import app
 from src import assist, consts
-from tests.challenge_report_integration import BASE, VIEW, WIDGET, served
+from tests.challenge_report_integration import BASE, VIEW, WIDGET, Fixture, served
 
 # Standalone wire fixture follows the existing integration-test conventions.
-# ruff: noqa: PLR2004, T201
+# ruff: noqa: ANN003, PLR2004, T201
 
 ID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
 KEY = "fixture-key-of-enough-length"
@@ -18,19 +18,20 @@ LEFT = {"kind": "interstitial", "state": "unresolved"}
 CLICK, DONE = {"type": "click", "x": 100, "y": 100}, {"type": "done"}
 
 
-def ask(client, path, seconds=20):
+def ask(client, path, seconds=20, **options):
     """Send one request with a key."""
     job = {"url": BASE + path, "maxTimeout": seconds, "assistKey": KEY, "requestId": ID}
+    job |= options
     answer = client.post("/v1", json=job)
     assert KEY not in answer.text, path
     return answer
 
 
-def by_hand(client, path, expected, action=None, seconds=20):
+def by_hand(client, path, expected, action=None, seconds=20, **options):
     """Hold a request at its check, send one input or none, and compare the answer."""
     view = f"/assist/{ID}"
     with ThreadPoolExecutor(1) as pool:
-        request = pool.submit(ask, client, path, seconds)
+        request = pool.submit(ask, client, path, seconds, **options)
         while (state := client.get(view, headers=HEADERS)).status_code != 200:
             assert not request.done(), (path, request.result().text)
             time.sleep(0.05)
@@ -67,6 +68,14 @@ def verify(client):
         by_hand(client, "/interstitial", ("interstitial", 408, LEFT), DONE)
         by_hand(client, "/form", ("checkbox_widget", 200, WIDGET), DONE)
         print("PASS Done alone passes nothing", flush=True)
+        # The answer to the POST shows a widget too, which nobody passes.
+        job = {"cmd": "request.post", "postData": "a=1", "preflightUrl": BASE + "/form"}
+        by_hand(client, "/x", ("checkbox_widget", 408, WIDGET), DONE, **job)
+        assert Fixture.posts == [], Fixture.posts
+        expected = "checkbox_widget", 200, WIDGET
+        by_hand(client, "/x", expected, CLICK, seconds=12, **job)
+        assert Fixture.posts == ["/x"], Fixture.posts
+        print("PASS a POST goes only past a preflight that was passed", flush=True)
         by_hand(client, "/interstitial", ("interstitial", 408, LEFT), seconds=8)
         by_hand(client, "/checkbox", ("checkbox_widget", 200, WIDGET), seconds=8)
         print("PASS what is left when time is up is reported", flush=True)
