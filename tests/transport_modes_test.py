@@ -383,7 +383,7 @@ def test_deadline_during_close_finishes_teardown_before_handoff():
 
 @pytest.mark.asyncio
 async def test_disconnect_during_browser_startup_releases_the_slot():
-    manager, gone, read = _SlowManager(start=30), asyncio.Event(), AsyncMock()
+    manager, gone, read = _SlowManager(start=0.1), asyncio.Event(), AsyncMock()
 
     async def receive():
         await gone.wait()
