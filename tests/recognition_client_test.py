@@ -427,6 +427,8 @@ OK_REPLY = {"v": 1, "status": "ok", "name": "w", "model": "m", "scores": [0.9, 0
 @pytest.mark.parametrize(
     "wrong",
     [
+        {"v": True},
+        {"v": 1.0},
         {"status": ["leak-7f3a"]},
         {"status": {"leak-7f3a": 1}},
         {"status": None},
@@ -441,6 +443,8 @@ OK_REPLY = {"v": 1, "status": "ok", "name": "w", "model": "m", "scores": [0.9, 0
         {"model": "leak-7f3a\ud800"},
     ],
     ids=[
+        "version-true",
+        "version-float",
         "status-array",
         "status-object",
         "status-missing",
@@ -508,8 +512,19 @@ async def test_malformed_answer_is_502(
 
 
 @pytest.mark.asyncio
-async def test_probe_ignores_text_that_cannot_be_encoded() -> None:
-    """A name or model with a lone surrogate must not break /ready."""
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"v": True}, ("unavailable", "worker", "unknown")),
+        ({"v": 1.0}, ("unavailable", "worker", "unknown")),
+        ({"name": "w\ud800", "model": "m\udfff"}, ("ready", "worker", "unknown")),
+    ],
+    ids=["version-true", "version-float", "surrogates"],
+)
+async def test_probe_refuses_nonsense(
+    answer: dict[str, Any], expected: tuple[str, str, str]
+) -> None:
+    """A wrong version is no ready worker; unusable names must not break /ready."""
 
     async def handler(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -517,9 +532,7 @@ async def test_probe_ignores_text_that_cannot_be_encoded() -> None:
         try:
             (length,) = struct.unpack("!I", await reader.readexactly(4))
             await reader.readexactly(length)
-            writer.write(
-                _pack({"v": 1, "status": "ok", "name": "w\ud800", "model": "m\udfff"})
-            )
+            writer.write(_pack({**OK_REPLY, **answer}))
             await writer.drain()
         finally:
             writer.close()
@@ -529,7 +542,7 @@ async def test_probe_ignores_text_that_cannot_be_encoded() -> None:
     client = WorkerClient(address)
     try:
         probe = await client.probe()
-        assert (probe.state, probe.name, probe.model) == ("ready", "worker", "unknown")
+        assert (probe.state, probe.name, probe.model) == expected
     finally:
         await client.close()
         server.close()

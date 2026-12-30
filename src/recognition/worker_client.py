@@ -101,7 +101,9 @@ async def read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
         raise BackendInvalid from error
     if not isinstance(data, dict):
         raise BackendInvalid
-    if data.get("v") != PROTOCOL_VERSION:
+    version = data.get("v")
+    # true and 1.0 also equal 1.
+    if type(version) is not int or version != PROTOCOL_VERSION:
         raise BackendInvalid
     return data
 
