@@ -47,7 +47,9 @@ const KEYS = {
   "ArrowUp": "Up", "ArrowDown": "Down", "ArrowLeft": "Left", "ArrowRight": "Right",
   "PageUp": "Page up", "PageDown": "Page down",
 };
-const ENDED = "This session has ended or the link is not valid. You can close this page.";
+const INVALID = "The link is not valid. Open the complete link you were given.";
+const WAITING = "No check to operate yet, or the link is not valid. This page keeps looking.";
+const ENDED = "This check has ended. If the request meets another one, it appears here.";
 const get = (id) => document.getElementById(id);
 const view = get("view"), picture = get("picture"), text = get("text");
 let session = null;
@@ -55,41 +57,46 @@ let session = null;
 const say = (message) => { if (get("status").textContent !== message) get("status").textContent = message; };
 const pause = (time) => new Promise((resolve) => setTimeout(resolve, time));
 
-function end(current, message) {
+// A request can meet several checks, each with the same ID and key.
+function leave(current) {
   if (session !== current) return;
-  session = null;
+  current.open = current.quiet = false;
+  current.until = null;
   view.hidden = true;
   get("left").textContent = "-";
+  get("kind").textContent = "";
   URL.revokeObjectURL(picture.src);
   picture.removeAttribute("src");
   text.value = "";
-  say(message);
+  say(current.found ? ENDED : WAITING);
 }
 
 // Leave the request mode alone: with "same-origin" the browser sends Origin: null.
 async function call(current, path, options = {}) {
   const headers = { ...options.headers, "X-Assist-Key": current.key };
   const answer = await fetch("/assist/" + current.id + path, { ...options, headers, cache: "no-store" });
-  if (answer.status === 404) end(current, ENDED);
+  if (answer.status === 404) leave(current);
   return answer;
 }
 
 async function readState(current) {
   const answer = await call(current, "");
-  if (!answer.ok) return;
+  if (answer.status === 404) return;
+  if (!answer.ok) throw new Error("No state");
   const state = await answer.json();
   current.width = state.width;
   current.height = state.height;
   current.until = Date.now() + state.secondsLeft * 1000;
+  current.open = current.found = true;
   if (session === current) get("kind").textContent = "Check: " + state.kind;
 }
 
 async function readPicture(current) {
   const answer = await call(current, "/picture");
-  if (session !== current) return;
+  if (session !== current || !current.open) return;
   if (!answer.ok) { current.quiet = false; say("No picture is available at the moment. Trying again."); return; }
   const next = URL.createObjectURL(await answer.blob());
-  if (session !== current) { URL.revokeObjectURL(next); return; }
+  if (session !== current || !current.open) { URL.revokeObjectURL(next); return; }
   const previous = picture.src;
   picture.src = next;
   if (previous) URL.revokeObjectURL(previous);
@@ -101,14 +108,15 @@ async function readPicture(current) {
 async function follow(current) {
   let next = 0;
   while (session === current) {
+    if (document.hidden) { await pause(500); continue; }
     try {
-      if (Date.now() >= next) { await readState(current); next = Date.now() + 5000; }
-      if (session === current && !document.hidden) await readPicture(current);
+      if (!current.open || Date.now() >= next) { await readState(current); next = Date.now() + 5000; }
+      if (session === current && current.open) await readPicture(current);
     } catch {
       if (session === current) { current.quiet = false; say("The connection failed. Trying again."); }
       await pause(1500);
     }
-    await pause(500);
+    await pause(current.open ? 500 : 2000);
   }
 }
 
@@ -117,12 +125,12 @@ function send(input, message) {
   const current = session;
   if (!current) return;
   current.sending = current.sending.then(async () => {
-    if (session !== current) return;
+    if (session !== current || !current.open) return;
     try {
       const answer = await call(current, "/input", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
       });
-      if (session !== current) return;
+      if (session !== current || !current.open) return;
       if (answer.ok) say(message);
       else if (answer.status === 429) say("Not sent: too many inputs are waiting. Try again in a moment.");
       else say("Not sent: the service refused this input.");
@@ -137,10 +145,11 @@ function start() {
   if (!link) { if (!session) say("Open the complete link you were given."); return; }
   history.replaceState(null, "", location.pathname);
   const dot = link.indexOf(".");
-  if (session) end(session, "");
+  if (session) leave(session);
+  session = null;
   // An ID has no other characters; anything else must not become a path.
-  if (dot < 1 || !/^[0-9A-Za-z-]+$/.test(link.slice(0, dot))) { say(ENDED); return; }
-  session = { id: link.slice(0, dot), key: link.slice(dot + 1), sending: Promise.resolve(), quiet: false };
+  if (dot < 1 || !/^[0-9A-Za-z{}:-]+$/.test(link.slice(0, dot))) { say(INVALID); return; }
+  session = { id: link.slice(0, dot), key: link.slice(dot + 1), sending: Promise.resolve(), open: false, found: false, quiet: false };
   say("Connecting.");
   follow(session);
 }

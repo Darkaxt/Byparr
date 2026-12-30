@@ -27,6 +27,7 @@ from src import assist, errors
 from src.assist import AssistOutcome, operate
 from src.engine import Error as PlaywrightError
 from src.middlewares import LimitBody, LogRequest
+from src.models import LinkRequest
 from src.utils import TimeoutTimer
 
 # ruff: noqa: ANN002, ANN003, ANN202, ASYNC110, C901, D102, D103, D107, PLR0915, PLR2004, SLF001
@@ -208,7 +209,9 @@ async def test_every_refusal_is_the_same_404() -> None:
         "wrong key": (ID, list((HTTPS | key(OTHER_KEY)).items())),
         "two keys": (ID, [*good.items(), ("X-Assist-Key", KEY)]),
         "unknown ID": (ID.replace("6", "7"), list(good.items())),
-        "malformed ID": ("..%2f..", list(good.items())),
+        "path as ID": ("..%2f..", list(good.items())),
+        "malformed ID": (ID[:-1], list(good.items())),
+        "malformed ID, wrong key": (ID + "0", list((HTTPS | key(OTHER_KEY)).items())),
         "other host": (ID, list((good | {"Host": "other.example"}).items())),
         "other port": (ID, list((good | {"Host": "assist.example:81"}).items())),
         "two hosts": (ID, [*good.items(), ("Host", "assist.example")]),
@@ -251,6 +254,25 @@ async def test_every_refusal_is_the_same_404() -> None:
             answer = await web.get("/assist", headers=httpx.Headers(cases[name][1]))
             assert visible(answer) == reference, name
         assert page.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spelling",
+    [ID.upper(), ID.replace("-", ""), f"{{{ID}}}", f"urn:uuid:{ID}"],
+)
+async def test_an_id_may_be_written_as_the_request_may_write_it(spelling) -> None:
+    assert str(LinkRequest(url=ORIGIN, requestId=spelling).request_id) == ID
+    page = FakePage()
+    async with asyncio.timeout(TEST_SECONDS), running(page), client() as web:
+        path = f"/assist/{spelling}"
+        assert (await web.get(path, headers=key())).status_code == 200
+        picture = await web.get(path + "/picture", headers=key())
+        assert picture.content == JPEG
+        sent = await web.post(path + "/input", json=CLICK, headers=key())
+        assert sent.status_code == 202
+        refused = await web.get(path, headers=key(OTHER_KEY))
+        assert refused.status_code == 404
 
 
 @pytest.mark.asyncio

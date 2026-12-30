@@ -176,11 +176,14 @@ async def nothing_left(page, web: httpx.AsyncClient) -> None:
 
 
 async def through_the_view(page, context) -> None:
-    """Use the real page: its policy, hashes, link, scaling and inputs."""
+    """Use the real page: its policy, hashes, link, scaling, inputs and patience."""
     view = await context.new_page()
+    picture = view.locator("#picture")
+    await view.goto(f"{VIEW}/assist#{ID.upper()}.{KEY}")
+    early = view.locator("#status", has_text="No check to operate yet")
+    await early.wait_for(timeout=10000)
+    assert not await picture.is_visible()
     async with asyncio.timeout(90), held(page) as task:
-        await view.goto(f"{VIEW}/assist#{ID}.{KEY}")
-        picture = view.locator("#picture")
         await picture.wait_for(state="visible", timeout=15000)
         assert view.url == VIEW + "/assist", "the key stayed in the address bar"
         box = await picture.bounding_box()
@@ -190,11 +193,18 @@ async def through_the_view(page, context) -> None:
         await view.get_by_role("button", name="Send", exact=True).click()
         await view.get_by_role("button", name="Enter", exact=True).click()
         assert await task is AssistOutcome.CLEARED
-        ended = view.locator("#status", has_text="This session has ended")
+        ended = view.locator("#status", has_text="This check has ended")
+        await ended.wait_for(timeout=10000)
+        assert not await picture.is_visible()
+    print("PASS check passed through the view in a real browser", flush=True)
+    async with asyncio.timeout(60), held(page) as task:
+        await picture.wait_for(state="visible", timeout=15000)
+        await view.get_by_role("button", name="Done", exact=True).click()
+        assert await task is AssistOutcome.DONE
         await ended.wait_for(timeout=10000)
         assert not await picture.is_visible()
     await view.close()
-    print("PASS check passed through the view in a real browser", flush=True)
+    print("PASS the open view waits for a check and shows the next one", flush=True)
 
 
 async def verify():

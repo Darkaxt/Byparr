@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager, suppress
 from enum import Enum, auto
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, Request
 from playwright.async_api import Page
@@ -96,6 +97,7 @@ class Done(_Input):
 
 
 PersonInput = Click | Text | Key | Done
+REQUEST_ID = TypeAdapter(UUID)
 INPUT = TypeAdapter(Annotated[PersonInput, Field(discriminator="type")])
 
 
@@ -376,12 +378,20 @@ def _refused() -> Response:
     return _answer({"detail": "Not Found"}, 404)
 
 
+def _canonical(request_id: str) -> str | None:
+    """Write an ID as its request does; /v1 accepts the same spellings."""
+    try:
+        return str(REQUEST_ID.validate_python(request_id))
+    except ValidationError:
+        return None
+
+
 def _session(request: Request, request_id: str) -> Session | None:
     """Find the session that this request may use."""
     if not transport_allowed(request):
         return None
     keys = request.headers.getlist("x-assist-key")
-    session = _sessions.get(request_id)
+    session = _sessions.get(_canonical(request_id))
     # Header values arrive decoded as Latin-1; a key is ASCII.
     given = _hash(keys[0] if len(keys) == 1 else "")
     expected = _NO_KEY if session is None else session.key_hash

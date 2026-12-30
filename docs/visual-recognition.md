@@ -159,7 +159,7 @@ keys in it.
 
 Choose a new random key for every request: 22 to 128 characters of `A-Z a-z 0-9 _ -`,
 holding at least 128 random bits. `openssl rand -hex 16` makes a good one. Also choose
-the request ID yourself, a UUID **in lower case**, as the link needs it.
+the request ID yourself, a UUID, as the link needs it.
 
 A complete example, for an `ASSIST_ORIGIN` of `https://byparr.example.org`:
 
@@ -173,18 +173,14 @@ curl -sS "$BYPARR/v1" -H 'Content-Type: application/json' -o answer.json \
   -w 'Status %{http_code}\n' \
   -d "{\"url\":\"https://www.example.org/\",\"maxTimeout\":600,\"requestId\":\"$ID\",\"assistKey\":\"$KEY\"}" &
 
-# 404 until a check is on the page; stop when the request was answered without one.
-until curl -sf -o /dev/null -H "X-Assist-Key: $KEY" "$BYPARR/assist/$ID"; do
-  kill -0 $! 2> /dev/null || break
-  sleep 1
-done
-kill -0 $! 2> /dev/null && echo "Open $BYPARR/assist#$ID.$KEY"
+echo "Open $BYPARR/assist#$ID.$KEY"
 wait
 ```
 
-1. Give the person the link `ASSIST_ORIGIN/assist#ID.KEY` only once the check is there,
-   as the example does. Opened too early, the page says that the session has ended, and
-   the link has to be opened again.
+1. Give the person the link `ASSIST_ORIGIN/assist#ID.KEY`. It may be opened at once: the
+   page waits until there is a check, and also shows the next one when a request meets
+   several. To call a person only when needed, ask `GET /assist/ID` with the key first:
+   it gives 404 until a check is there.
 2. The person passes the check: a click on the picture clicks the page, and there is a
    field for text and buttons for keys. The picture is new about twice a second.
 3. When a check goes away, the service notices it and the request goes on by itself.
