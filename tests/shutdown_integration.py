@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -388,6 +389,23 @@ def test_disconnect_during_browser_start() -> None:
         worker.join(timeout=5)
 
 
+def hold_pictures(begun: Path) -> None:
+    """Tell that a picture for a person has begun, and take it once shutdown starts."""
+    from src.assist import Session  # noqa: PLC0415
+    from src.utils import browser_admission  # noqa: PLC0415
+
+    take = Session._screenshot  # noqa: SLF001
+
+    async def held(session: Session) -> bytes:
+        begun.touch()  # noqa: ASYNC240
+        async with asyncio.timeout(30):
+            while not browser_admission.closing:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        return await take(session)
+
+    Session._screenshot = held  # noqa: SLF001
+
+
 def serve() -> None:
     """Run the real service under the offline browser launcher."""
     sys.path.insert(0, str(ROOT))
@@ -397,6 +415,8 @@ def serve() -> None:
     from src.consts import HOST, PORT  # noqa: PLC0415
     from tools.offline_browser import offline_browser  # noqa: PLC0415
 
+    if marker := os.environ.get("BYPARR_PICTURE_BEGUN"):
+        hold_pictures(Path(marker))
     binary = Path(os.environ["BYPARR_OFFLINE_BINARY"])
     true_headless = os.environ.get("BYPARR_OFFLINE_TRUE_HEADLESS") == "1"
     with offline_browser(binary, true_headless=true_headless):

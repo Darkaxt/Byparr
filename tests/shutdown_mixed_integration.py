@@ -17,7 +17,6 @@ import urllib.error
 import urllib.request
 from base64 import b64encode
 from concurrent.futures import Future, ThreadPoolExecutor
-from http.client import HTTPConnection, HTTPException
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -44,7 +43,6 @@ ASSIST_SECONDS = 20
 GRACE_SECONDS = 35
 # What must still be running when the grace is over.
 OUTLASTS_GRACE = 120
-PICTURE_INTERVAL = 0.5
 
 
 class Site(checks.Fixture):
@@ -151,26 +149,6 @@ def view(port: int, path: str = "") -> int | None:
         return None
 
 
-def read_picture(port: int, pool: ThreadPoolExecutor) -> Future:
-    """Start reading a new picture; return once the service is at it."""
-    connection = HTTPConnection("127.0.0.1", port, timeout=30)
-
-    def status() -> int | None:
-        with contextlib.closing(connection):
-            try:
-                reply = connection.getresponse()
-                reply.read()
-            except OSError, HTTPException:
-                return None
-            return reply.status
-
-    connection.request("GET", f"/assist/{ID}/picture", headers={"X-Assist-Key": KEY})
-    reading = pool.submit(timed, status)
-    # The service takes requests in turn, so with this answer it has the other one.
-    assert view(port) == 200
-    return reading
-
-
 def wait_until(condition, what: str, seconds: float = 60) -> None:
     deadline = time.monotonic() + seconds
     while not condition():
@@ -185,7 +163,7 @@ def timed(call, *args) -> tuple[object, float]:
 
 
 def start_everything(
-    port: int, site: str, pool: ThreadPoolExecutor
+    port: int, site: str, pool: ThreadPoolExecutor, picture_begun: Path
 ) -> dict[str, Future]:
     """Hold the browser at a check, then start one piece of every other kind of work."""
 
@@ -221,13 +199,12 @@ def start_everything(
         lambda: ready()["browser"]["queued"] == 1 and "/slow" in Site.asked,
         "queued and HTTP request",
     )
-    # A picture that is not older than the interval is given at once.
-    assert view(port, "/picture") == 200
     # The recognition lasts five seconds, so it comes last.
     work["recognition"] = pool.submit(timed, recognize, port, FIXTURE_SLEEP_BYTES)
     wait_until(lambda: ready()["recognition"]["active"] == 1, "recognition")
-    time.sleep(PICTURE_INTERVAL + 0.1)
-    work["picture"] = read_picture(port, pool)
+    # The service itself holds the picture from its start until shutdown begins.
+    work["picture"] = pool.submit(timed, view, port, "/picture")
+    wait_until(picture_begun.exists, "picture", 15)
     assert not any(each.done() for each in work.values()), work
     return work
 
@@ -263,6 +240,7 @@ def test_mixed_shutdown() -> None:
         ThreadPoolExecutor(5) as pool,
     ):
         address = Path(folder, "worker.sock")
+        picture_begun = Path(folder, "picture-begun")
         port = free_port()
         worker = start_worker(f"unix:{address}")
         service = None
@@ -274,12 +252,13 @@ def test_mixed_shutdown() -> None:
                 RECOGNITION_BACKEND="worker",
                 RECOGNITION_ADDRESS=f"unix:{address}",
                 ASSIST_ORIGIN=f"http://127.0.0.1:{port}",
+                BYPARR_PICTURE_BEGUN=str(picture_begun),
             )
             wait_until(
                 lambda: wait_ready(port, 60)["recognition"]["state"] == "ready",
                 "worker ready",
             )
-            work = start_everything(port, site, pool)
+            work = start_everything(port, site, pool, picture_begun)
             assert browser_pids(), "Positive control: no browser before SIGTERM"
 
             signalled = time.monotonic()
