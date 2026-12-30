@@ -16,7 +16,6 @@ from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from enum import Enum, auto
-from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -27,7 +26,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from src.admission import uninterrupted_exit
-from src.consts import ASSIST_ORIGIN
+from src.consts import ASSIST_ORIGIN, is_loopback
 from src.engine import Error as PlaywrightError
 from src.utils import TimeoutTimer, logger
 
@@ -321,10 +320,7 @@ def _loopback_peer(request: Request) -> bool:
     """
     if request.client is None or "x-forwarded-for" in request.headers:
         return False
-    try:
-        return ip_address(request.client.host).is_loopback
-    except ValueError:
-        return False
+    return is_loopback(request.client.host)
 
 
 def transport_allowed(request: Request) -> bool:
@@ -354,6 +350,10 @@ HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
+}
+SUBMITTED = {
+    202: {"status": "queued"},
+    429: {"detail": "Too many inputs are waiting"},
 }
 PAGE_HEADERS = HEADERS | {
     "Content-Security-Policy": (
@@ -455,11 +455,8 @@ async def assist_input(request: Request, request_id: str) -> Response:
     if action is None or (isinstance(action, Click) and not session.contains(action)):
         return _answer({"detail": "Invalid input"}, 422)
     status = session.submit(action)
-    if status == 404:  # noqa: PLR2004 - it ended while the body arrived
-        return _refused()
-    if status == 429:  # noqa: PLR2004
-        return _answer({"detail": "Too many inputs are waiting"}, 429)
-    return _answer({"status": "queued"}, status)
+    # Without an entry the session ended while the body arrived.
+    return _answer(SUBMITTED[status], status) if status in SUBMITTED else _refused()
 
 
 @router.api_route(
