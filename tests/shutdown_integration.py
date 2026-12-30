@@ -89,7 +89,9 @@ def _clean_sigterm_code(code: int) -> bool:
     return code in (0, -signal.SIGTERM)
 
 
-def start_service(port: int, grace_seconds: int = 2) -> subprocess.Popen[str]:
+def start_service(
+    port: int, grace_seconds: int = 2, **settings: str
+) -> subprocess.Popen[str]:
     env = os.environ.copy()
     env.update(
         {
@@ -98,6 +100,7 @@ def start_service(port: int, grace_seconds: int = 2) -> subprocess.Popen[str]:
             "LOG_LEVEL": "INFO",
             "SHUTDOWN_GRACE_SECONDS": str(grace_seconds),
         }
+        | settings
     )
     return subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "--serve"],

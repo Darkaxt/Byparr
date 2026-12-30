@@ -34,6 +34,7 @@ FIXTURES = (
     "javascript_interstitial_integration",
     "transport_modes_integration",
     "shutdown_integration",
+    "shutdown_mixed_integration",
     "assist_integration",
 )
 
