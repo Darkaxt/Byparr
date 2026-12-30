@@ -30,6 +30,7 @@ FIXTURES = (
     "script_integration",
     "challenge_classification_integration",
     "challenge_report_integration",
+    "challenge_assist_integration",
     "javascript_interstitial_integration",
     "transport_modes_integration",
     "shutdown_integration",
