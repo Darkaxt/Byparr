@@ -501,6 +501,50 @@ def test_widget_after_a_post(
     assert site.dep.page.goto.await_count == 1
 
 
+@pytest.mark.parametrize("outcome", ["DONE", "EXPIRED"])
+def test_known_check_left_after_a_post(
+    site: Site, assist: SimpleNamespace, outcome: str
+):
+    """The POST was sent, so its answer is the page that is named."""
+    site.shown = "interstitial"
+    assist.actions = [lambda: Outcome[outcome]]
+    answer = post(cmd="request.post", postData="x=1", assistKey=KEY)
+    assert (answer.status_code, answer.json()) == (
+        408,
+        {
+            "detail": "The check is still on the page",
+            "challenge": unresolved("interstitial"),
+        },
+    )
+    assert site.dep.page.goto.await_count == 1
+
+
+@pytest.mark.parametrize(("again", "status"), [(False, 200), (True, 409)])
+def test_permitted_replay_after_a_person_passed_the_check(
+    site: Site, assist: SimpleNamespace, again: bool, status: int
+):
+    """One more POST, and none after that."""
+    site.shown = "interstitial"
+
+    def pass_it() -> Outcome:
+        site.show(None)
+        return Outcome.CLEARED
+
+    def pass_and_meet_another() -> Outcome:
+        pass_it()
+        if again:
+            site.dep.page.goto.side_effect = lambda *_, **__: (
+                setattr(site, "shown", "interstitial")
+                or site.dep.page.goto.return_value
+            )
+        return Outcome.CLEARED
+
+    assist.actions = [pass_and_meet_another, pass_it]
+    job = {"cmd": "request.post", "postData": "x=1", "replayPostOnChallenge": True}
+    assert post(**job, assistKey=KEY).status_code == status
+    assert site.dep.page.goto.await_count == 2
+
+
 def test_every_document_can_be_handed_over(site: Site, assist: SimpleNamespace):
     """A widget can lead to the next one."""
     site.shown = "checkbox_widget"

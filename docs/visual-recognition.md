@@ -192,7 +192,16 @@ wait
 | No check appeared | The normal answer; nobody was needed |
 | Done, or time up, with one of the `unresolved` checks still there | 408 with `challenge` |
 | Done, or time up, with a widget still there | 200 with the page and `challenge` |
-| A POST met a check | 409, as without a key; the POST is not handed over |
+
+For a POST, the page that answers it can be handed over as well. The POST has been sent
+by then, so these answers differ:
+
+| What happened with a POST | Answer to the `/v1` request |
+|---|---|
+| The check on the answer was passed | 409: the POST is not sent again by itself. With `replayPostOnChallenge` it is sent once more, and that answer counts; if it meets a check too that is passed, 409 |
+| A widget is still on the answer | 200 with the page and `challenge`; the POST is not sent again |
+| One of the `unresolved` checks is still on the answer | 408 with `challenge`, `The check is still on the page` |
+| A check is still on the page of `preflightUrl` | 408 with `challenge`, `The check is still on the preflight page; the POST was not sent` |
 
 Good to know:
 
@@ -206,8 +215,8 @@ Good to know:
 - `maxTimeout` may be 1 to 600 seconds here. It starts when the request gets the
   browser, not while it waits for it. Values from 1000 on are milliseconds, as
   everywhere: 600 and 600000 are the same.
-- For a POST, use `preflightUrl`: a check on that page can be handed over, and the POST
-  is sent afterwards.
+- For a POST, use `preflightUrl`: the person passes the check on that page, and the POST
+  is sent once afterwards. It is not sent while a check is left there.
 - Closing the `/v1` connection ends the session and frees the browser.
 - When the service stops, the view stops with it.
 - Anybody with the key operates that page. The key is a secret, the ID is not. Do not
