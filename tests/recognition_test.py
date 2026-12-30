@@ -21,7 +21,11 @@ from fastapi.testclient import TestClient
 
 from src.errors import install
 from src.recognition.api import build_router
-from src.recognition.backends import create_backend
+from src.recognition.backends import (
+    BackendResult,
+    BackendUnsupported,
+    create_backend,
+)
 from src.recognition.contracts import (
     MAX_IMAGE_BYTES,
     MAX_RECOGNIZE_BODY_BYTES,
@@ -806,3 +810,78 @@ async def test_cold_probe_does_not_take_the_tasks_away() -> None:
             assert state["probes"] == 1
         finally:
             await asyncio.wait_for(service.close(), timeout=2.0)
+
+
+class _Clock:
+    now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _classify_within_a_second(
+    service: RecognitionService, image: str
+) -> httpx.Response:
+    transport = httpx.ASGITransport(app=_make_app(service))
+    async with (
+        asyncio.timeout(2.0),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        return await client.post(
+            "/v1/recognize",
+            headers={"X-Timeout-Ms": "1000"},
+            json={"task": "classify", "image": image, "labels": ["a", "b"]},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("parsing", "expected"), [(0.01, 200), (0.1, 408)])
+@pytest.mark.parametrize(
+    "case", ["recognized", "uncertain", "format", "task", "backend unsupported"]
+)
+async def test_deadline_covers_parsing_for_every_outcome(
+    case: str, parsing: float, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5.2: the body is complete at 950 of 1000 ms; parsing must fit in the rest."""
+    clock = _Clock()
+    entry = {"error": "unsupported"} if case.startswith("backend") else {"scores": [0.9, 0]}
+    backend = MockBackend(
+        table={} if case == "uncertain" else {hashlib.sha256(PNG_A).hexdigest(): entry},
+        tasks=frozenset({"similarity"} if case == "task" else {"classify"}),
+    )
+    service = RecognitionService(backend, clock=clock)
+    parse = service._parse_request  # noqa: SLF001
+
+    def slow_parse(raw: bytes) -> object:
+        clock.now = 0.95 + parsing
+        return parse(raw)
+
+    monkeypatch.setattr(service, "_parse_request", slow_parse)
+    image = _b64(BAD_SIG if case == "format" else PNG_A)
+    answer = await _classify_within_a_second(service, image)
+    assert answer.status_code == expected, answer.text
+    if expected == 200:  # noqa: PLR2004
+        assert answer.json()["outcome"] in {case, "unsupported"}
+        assert answer.json()["elapsedMs"] == 960  # noqa: PLR2004
+    assert service.admission.active == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["scores", "unsupported", "never"])
+async def test_deadline_covers_any_backend(late: str) -> None:
+    """R5.2: an answer after the deadline is a 408, and no backend is waited for longer."""
+    clock = _Clock()
+
+    class LateBackend(MockBackend):
+        async def recognize(self, *_args: object) -> BackendResult:
+            if late == "never":
+                await asyncio.sleep(3)
+            clock.now += 2
+            if late == "unsupported":
+                raise BackendUnsupported
+            return BackendResult("late", "late", [0.9, 0.1])
+
+    service = RecognitionService(LateBackend(), clock=clock)
+    answer = await _classify_within_a_second(service, _b64(PNG_A))
+    assert answer.status_code == 408  # noqa: PLR2004
+    assert service.admission.active == 0

@@ -245,7 +245,7 @@ class RecognitionService:
             receiver.start()
             return await self._execute_admitted(receiver, deadline, started)
         except Exception as error:
-            return self._error_response(error, started)
+            return self._error_response(error)
         finally:
             if receiver is not None:
                 await receiver.stop()
@@ -264,16 +264,20 @@ class RecognitionService:
     ) -> JSONResponse:
         raw_body = await receiver.read_body(deadline)
         parsed = self._parse_request(raw_body)
+        deadline.require()
         images, labels = self._decode_images(parsed)
         check_image_sizes(images)
         if not all(has_supported_signature(img) for img in images):
-            return self._unsupported("format", started)
+            return self._unsupported("format", started, deadline)
         if parsed.task not in self.backend.tasks:
-            return self._unsupported("task", started)
+            return self._unsupported("task", started, deadline)
 
-        result = await self._run_backend(
-            parsed.task, images, labels, deadline, receiver
-        )
+        try:
+            result = await self._run_backend(
+                parsed.task, images, labels, deadline, receiver
+            )
+        except BackendUnsupported as error:
+            return self._unsupported(error.reason, started, deadline)
         expected = len(labels) if parsed.task == "classify" else len(images) - 1
         min_margin = (
             parsed.min_margin if isinstance(parsed, ClassifyRequest) else 0.0
@@ -291,27 +295,24 @@ class RecognitionService:
                 {"detail": "Recognition backend returned invalid scores"},
                 status_code=502,
             )
-        elapsed_ms = max(0, int((self._clock() - started) * 1000))
         response = RecognizeResponse(
             outcome=decision.outcome,
             backend=result.name,
             model=result.model,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=self._elapsed_ms(started, deadline),
             scores=list(result.scores),
             matches=decision.matches,
             reason=decision.reason,
         )
         return JSONResponse(response.to_payload(), status_code=200)
 
-    def _error_response(self, error: Exception, started: float) -> JSONResponse:
+    def _error_response(self, error: Exception) -> JSONResponse:
         if isinstance(error, ContractError):
             if error.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
                 return JSONResponse({"detail": error.message}, status_code=413)
             return JSONResponse(
                 {"detail": error.to_detail()}, status_code=error.status_code
             )
-        if isinstance(error, BackendUnsupported):
-            return self._unsupported(error.reason, started)
         if isinstance(error, BackendBadImage):
             detail = [
                 {
@@ -403,8 +404,12 @@ class RecognitionService:
         disconnect = asyncio.create_task(receiver.disconnected.wait())
         try:
             done, _ = await asyncio.wait(
-                (job, disconnect), return_when=asyncio.FIRST_COMPLETED
+                (job, disconnect),
+                timeout=deadline.require(),
+                return_when=asyncio.FIRST_COMPLETED,
             )
+            if not done:
+                raise TimeoutError
             if disconnect in done:
                 job.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -418,13 +423,19 @@ class RecognitionService:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await pending
 
-    def _unsupported(self, reason: str, started: float) -> JSONResponse:
-        elapsed_ms = max(0, int((self._clock() - started) * 1000))
+    def _elapsed_ms(self, started: float, deadline: Deadline) -> int:
+        """Time a successful answer, refused once the deadline has passed."""
+        deadline.require()
+        return max(0, int((self._clock() - started) * 1000))
+
+    def _unsupported(
+        self, reason: str, started: float, deadline: Deadline
+    ) -> JSONResponse:
         response = RecognizeResponse(
             outcome="unsupported",
             backend=self.backend.name,
             model=self.backend.model,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=self._elapsed_ms(started, deadline),
             scores=None,
             matches=[],
             reason="format" if reason == "format" else "task",
